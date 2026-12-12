@@ -27,6 +27,7 @@
 #include "llviewerprecompiledheaders.h"
 #include "llviewerwindow.h"
 #include "mgphonecamera.h" // <MG/>
+#include "mgphonemeshlab.h" // <MG/> Mesh Lab: keys before the menus, the meshes in the 3D pass
 
 
 // system library includes
@@ -3264,6 +3265,15 @@ bool LLViewerWindow::handleKey(KEY key, MASK mask)
         return true;
     }
 
+    // <MG> Mesh Lab's shortcuts (G R S, E, Tab, Ctrl+Z...) while the 3D view has the keys,
+    // before the menus (Ctrl+B, Ctrl+R, Ctrl+Z are menu accelerators otherwise)
+    if (MGPhoneMeshLab::handleKey(key, mask))
+    {
+        LLViewerEventRecorder::instance().logKeyEvent(key, mask);
+        return true;
+    }
+    // </MG>
+
     LLFocusableElement* keyboard_focus = gFocusMgr.getKeyboardFocus();
 
     if (keyboard_focus
@@ -5136,6 +5146,12 @@ void LLViewerWindow::renderSelections( bool for_gl_pick, bool pick_parcel_walls,
             FSToolCompPoseTranslate::getInstance()->render();
     }
     // </FS:Beq>
+    // <MG> Mesh Lab's meshes, whatever tool is active (holding Alt to orbit switches tools)
+    if (!for_hud && !for_gl_pick)
+    {
+        MGPhoneMeshLab::render3D();
+    }
+    // </MG>
 
     // Draw fence around land selections
     if (for_gl_pick)

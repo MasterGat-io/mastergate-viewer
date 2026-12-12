@@ -769,6 +769,8 @@ namespace
                 v->setTEFullbright((U8)i, 0);
                 v->setTEScale((U8)i, 1.f, 1.f);
             }
+            // <MG> the block Look marked in use goes too (local only, nothing sent)
+            if (v->hasRenderMaterialParams()) v->setParameterEntryInUse(LLNetworkData::PARAMS_RENDER_MATERIAL, false, false);
             v->markForUpdate();
             if (v->mDrawable.notNull()) gPipeline.markRebuild(v->mDrawable, LLDrawable::REBUILD_ALL);
         }
@@ -6776,7 +6778,13 @@ namespace
             v->setTEColor(te, LLColor4::white);
             v->setTEFullbright(te, 0);
             v->setTEGlow(te, f.glow);
-            if (f.gltfWorld.notNull()) v->setRenderMaterialID(f.te, f.gltfWorld, false, true);
+            if (f.gltfWorld.notNull())
+            {
+                v->setRenderMaterialID(f.te, f.gltfWorld, false, true);
+                // <MG> the render-material block must be "in use", or the next geometry rebuild
+                // (updateTEMaterialTextures) strips the GLTF material whose id reads null. Local only.
+                if (!v->hasRenderMaterialParams()) v->setParameterEntryInUse(LLNetworkData::PARAMS_RENDER_MATERIAL, true, false);
+            }
         }
         else
         {

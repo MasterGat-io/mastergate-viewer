@@ -574,6 +574,18 @@ void LLFloaterModelPreview::loadModel(S32 lod, const std::string& file_name, boo
     mModelPreview->loadModel(file_name, lod, force_disable_slm);
 }
 
+// <MG> Mesh Lab
+void LLFloaterModelPreview::loadModelWithLodFiles(const std::string& file_name)
+{
+    if (mModelPreview->mLoading)
+    {
+        return;
+    }
+    mModelPreview->mLookUpLodFiles = true;
+    loadModel(LLModel::LOD_HIGH, file_name);
+}
+// </MG>
+
 void LLFloaterModelPreview::onClickCalculateBtn()
 {
     clearLogTab();

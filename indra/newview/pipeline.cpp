@@ -29,6 +29,8 @@
 #include "pipeline.h"
 #include "mgloadingfx.h" // <MG/>
 #include "mgphonecamera.h" // <MG/>
+#include "mgmeshlabbridge.h" // <MG/>
+#include "mgphonemeshlab.h" // <MG/>
 
 // library includes
 #include "llimagepng.h"
@@ -4108,6 +4110,12 @@ void render_hud_elements()
     {
         LLHUDText::renderAllHUD();
     }
+    // <MG> a picture of Mesh Lab for Claude is taken with the UI off: the meshes are drawn all the same
+    if (!LLPipeline::sReflectionRender && !gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI) && MGMeshLabBridge::snapshotting())
+    {
+        MGPhoneMeshLab::render3D();
+    }
+    // </MG>
 
     gUIProgram.unbind();
 }

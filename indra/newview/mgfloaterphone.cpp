@@ -60,6 +60,7 @@
 #include "mgphonecreator.h" // <MG/>
 #include "mgphonebody.h" // <MG/> Body Studio
 #include "mgphoneanimstudio.h" // <MG/> Animation Studio
+#include "mgphonemeshlab.h" // <MG/> Mesh Lab
 // <MG> viewfinder mode hides the viewer's interface like mouselook does
 #include "llchicletbar.h"
 #include "lldraghandle.h"
@@ -226,6 +227,7 @@ void MGFloaterPhone::onClose(bool app_quitting)
     MGPhoneCreator::onClose();
     MGPhoneBody::onClose(); // <MG/> Body Studio: previews off, the skeleton as the worn shape makes it
     MGPhoneAnimStudio::onClose(); // <MG/> Animation Studio: the avatar let go, the AO back, the timeline off
+    MGPhoneMeshLab::onClose(); // <MG/> Mesh Lab: autosaved, the panels and the tool off
     // </MG>
     // <MG> the Camera's live changes (exposure, sky, freeze, guides) never outlive the phone
     if (!app_quitting)
@@ -592,6 +594,11 @@ void MGFloaterPhone::runCommand(const std::string& cmd, const LLSD& args, S32 se
     else if (MGPhoneAnimStudio::isCommand(cmd))
     {
         result = MGPhoneAnimStudio::runCommand(cmd, args);
+    }
+    // Mesh Lab: live modelling in the 3D view, panels, export / upload (mlab_*)
+    else if (MGPhoneMeshLab::isCommand(cmd))
+    {
+        result = MGPhoneMeshLab::runCommand(cmd, args);
     }
     // a new release: download, check, install over this one (update_*)
     else if (MGPhoneUpdate::isCommand(cmd))
@@ -1087,6 +1094,7 @@ void MGFloaterPhone::draw()
     MGPhoneCreator::idle(); // <MG/> Creator Lab: file loads / reloads, the stress test
     MGPhoneBody::idle(); // <MG/> Body Studio: old previews cleaned, the "off" animation stopped
     MGPhoneAnimStudio::idle(); // <MG/> Animation Studio: a ring let go, old previews cleaned
+    MGPhoneMeshLab::idle(); // <MG/> Mesh Lab: state to the page, autosave, the tool kept
 
     // <MG> the viewfinder follows the window; a silent page gives the interface back
     const LLRect drawn_at = getRect(); // where LLFloaterView placed us for this frame

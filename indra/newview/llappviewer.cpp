@@ -27,6 +27,8 @@
 #include "llviewerprecompiledheaders.h"
 
 #include "llappviewer.h"
+#include "mgmeshlabbridge.h" // <MG/> Mesh Lab for Claude: off before APR goes
+#include "mgphonemeshlab.h" // <MG/> Mesh Lab's session lock at a clean quit
 
 // Viewer includes
 #include "llversioninfo.h"
@@ -2006,6 +2008,8 @@ void LLAppViewer::flushLFSIO()
 
 bool LLAppViewer::cleanup()
 {
+    MGMeshLabBridge::cleanup(); // <MG/> the Claude bridge's listener and its file go first
+    MGPhoneMeshLab::atExit(); // <MG/> a clean quit: Mesh Lab's session lock goes (a freeze leaves it)
 #if LL_VELOPACK
     // Apply any pending Velopack update before shutdown
     if (velopack_is_update_pending())

@@ -29,6 +29,7 @@
 #include "llappviewer.h"
 #include "llstartup.h"
 #include "mgphoneauth.h" // <MG/>
+#include "mgmeshlabbridge.h" // <MG/>
 #include "mgloadingfx.h" // <MG/>
 
 #if LL_VELOPACK && LL_WINDOWS
@@ -3377,6 +3378,7 @@ bool idle_startup()
 
         MGPhoneAuth::onLogin(); // <MG/> silent MG Phone sign-in + native notifications
         MGLoadingFX::start(); // <MG/> the world loading, made visible (hologram)
+        MGMeshLabBridge::onLogin(); // <MG/> Mesh Lab for Claude (only with MGMeshLabClaude on)
 
         // <FS:Ansariel> Draw Distance stepping; originally based on SpeedRez by Henri Beauchamp, licensed under LGPL
         if (gSavedSettings.getBOOL("FSRenderFarClipStepping"))

@@ -160,6 +160,19 @@ set(viewer_SOURCE_FILES
     mgphonecreator.cpp # <MG/> the MG Phone Creator Lab (garment test on Local Mesh)
     mgphonebody.cpp # <MG/> the MG Phone Body Studio (shape, morphs, inflation)
     mgphoneanimstudio.cpp # <MG/> the MG Phone Motion Lab (keyframes, timeline, paths, .anim)
+    mgphonemeshlab.cpp # <MG/> the MG Phone Mesh Lab (live modelling in the 3D view)
+    mgmeshlabbridge.cpp # <MG/> Mesh Lab for Claude: the local bridge the MCP server talks to
+    mgmeshcore.cpp # <MG/> Mesh Lab: the modelling kernel
+    mgmeshbake.cpp # <MG/> Mesh Lab: texture baking (material transfer, AO, edges, high to low)
+    mgtextools.cpp # <MG/> Mesh Lab: texture tools (tileable, normal from height, colour adjust, patterns, legacy maps)
+    mgmeshpaint.cpp # <MG/> Mesh Lab: 3D painting (layers, smart masks, material layers, decals)
+    mgmeshsculpt.cpp # <MG/> Mesh Lab: sculpting brushes, mask, filters, voxel remesh, decimate
+    mgmeshtopo.cpp # <MG/> Mesh Lab: remesh, simplify, planar dissolve, tris to quads, LODs
+    mgmeshuvproj.cpp # <MG/> Mesh Lab: Quick UV projectors (box, plane, cylinder, sphere), displace from picture
+    mgmeshslcost.cpp # <MG/> Mesh Lab: land impact target (LOD solver), physics shapes, upload check
+    mgmeshcurve.cpp # <MG/> Mesh Lab: curves (roads, pipes, rails, walls, fences, cables), bend along a path
+    mgmesharch.cpp # <MG/> Mesh Lab: parametric parts (walls with openings, windows, doors, stairs, roofs...)
+    mgmeshmods.cpp # <MG/> Mesh Lab: the modifier stack
     mgmotionread.cpp # <MG/> motion files (FBX, BVH, Collada) for the Motion Lab converter
     mgcreatordae.cpp # <MG/> Creator Lab: COLLADA reader / writer for Make it fit
     mgcreatorrefit.cpp # <MG/> Creator Lab: versions for other bodies (refit)
@@ -1054,6 +1067,19 @@ set(viewer_HEADER_FILES
     mgphonecreator.h # <MG/>
     mgphonebody.h # <MG/>
     mgphoneanimstudio.h # <MG/>
+    mgphonemeshlab.h # <MG/>
+    mgmeshlabbridge.h # <MG/>
+    mgmeshcore.h # <MG/>
+    mgmeshbake.h # <MG/>
+    mgtextools.h # <MG/>
+    mgmeshpaint.h # <MG/>
+    mgmeshsculpt.h # <MG/>
+    mgmeshtopo.h # <MG/>
+    mgmeshuvproj.h # <MG/>
+    mgmeshslcost.h # <MG/>
+    mgmeshcurve.h # <MG/>
+    mgmesharch.h # <MG/>
+    mgmeshmods.h # <MG/>
     mgmotionread.h # <MG/>
     mgcreatordae.h # <MG/>
     mgcreatorrefit.h # <MG/>

@@ -107,6 +107,9 @@ public:
     void            loadModel(S32 lod, const std::string& file_name, bool force_disable_slm = false);
 
     void            loadHighLodModel();
+    // <MG> Mesh Lab: the High file, then its _LOD2 / _LOD1 / _LOD0 / _PHYS files next to it (as "Load from file" does)
+    void            loadModelWithLodFiles(const std::string& file_name);
+    // </MG>
 
     void onViewOptionChecked(LLUICtrl* ctrl);
     void onUploadOptionChecked(LLUICtrl* ctrl);

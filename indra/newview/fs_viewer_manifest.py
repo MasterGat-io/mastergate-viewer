@@ -126,15 +126,11 @@ class FSViewerManifest:
         except Exception as e:
             print(f"Couldn't sign windows installer: {installer_path}. Error: {e}")
 
-    # <MG> Signing with MasterGate's own certificate (OV / open source / EV), next to
-    # Firestorm's Azure Trusted Signing above. Public code signing keys live on hardware
-    # (USB token, or a cloud HSM such as Certum SimplySign whose desktop app shows the
-    # certificate in the Windows store), so signtool picks the certificate by thumbprint.
-    # Set in the local build environment (a signing script kept outside the repository):
-    #   MGV_SIGN_THUMBPRINT  SHA-1 thumbprint of the certificate (certmgr.msc > Personal)
-    #   MGV_SIGN_TIMESTAMP   RFC 3161 timestamp server (default: Certum's)
-    # Without MGV_SIGN_THUMBPRINT nothing changes: the build stays unsigned. With it, a
-    # signing failure stops the package, so an unsigned Setup is never shipped by mistake.
+    # <MG> Optional signing with MasterGate's certificate, picked by thumbprint from the
+    # Windows store (hardware token / cloud HSM keys).
+    #   MGV_SIGN_THUMBPRINT  certificate SHA-1 thumbprint (unset: unsigned build)
+    #   MGV_SIGN_TIMESTAMP   RFC 3161 timestamp server (default: Certum)
+    # When set, a signing failure stops the package.
     def mg_sign_thumbprint(self):
         return os.getenv('MGV_SIGN_THUMBPRINT', '').replace(' ', '').strip()
 

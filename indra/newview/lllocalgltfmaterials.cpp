@@ -497,6 +497,41 @@ LLUUID LLLocalGLTFMaterialMgr::getWorldIDForFile(const std::string& filename, S3
     }
     return LLUUID::null;
 }
+
+// <MG> Mesh Lab: the material list forgets a local material no face used for 30 s
+// (LLGLTFMaterialList::flushMaterials: only the list and this manager hold it). A face given its
+// world id afterwards asks the asset server for it ("Asset request failed") and stays blank.
+// Put it back in the list; returns the material (null when this world id is not a local one).
+LLFetchedGLTFMaterial* LLLocalGLTFMaterialMgr::ensureRegistered(const LLUUID& world_id)
+{
+    if (world_id.isNull()) return nullptr;
+    for (local_list_iter iter = mMaterialList.begin(); iter != mMaterialList.end(); iter++)
+    {
+        if ((*iter)->getWorldID() == world_id)
+        {
+            gGLTFMaterialList.addMaterial(world_id, *iter);
+            return *iter;
+        }
+    }
+    return nullptr;
+}
+
+// Mesh Lab rewrites a material's .gltf as values change (several times a second while typing).
+// updateSelf compares asctime() strings, so a second write within the same second was never read:
+// read the file again now, whatever its time says. Returns false when it is not local or failed.
+bool LLLocalGLTFMaterialMgr::reloadNow(const LLUUID& world_id)
+{
+    if (world_id.isNull()) return false;
+    for (local_list_iter iter = mMaterialList.begin(); iter != mMaterialList.end(); iter++)
+    {
+        if ((*iter)->getWorldID() == world_id)
+        {
+            (*iter)->forgetModified();
+            return (*iter)->updateSelf();
+        }
+    }
+    return false;
+}
 // </MG>
 
 void LLLocalGLTFMaterialMgr::doUpdates()
