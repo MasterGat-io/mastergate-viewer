@@ -21,6 +21,8 @@
 #ifndef MG_PHONECREATOR_H
 #define MG_PHONECREATOR_H
 
+namespace MGCreatorDae { struct File; }
+
 #include "llsd.h"
 
 // Creator Lab, on Firestorm's Local Mesh (vjlocalmesh): a .dae / .gltf file from the
@@ -75,6 +77,12 @@ namespace MGPhoneCreator
 
     // the phone closed: the test or hold ends, the AO and the shape come back
     void onClose();
+
+    // for Mesh Lab's Rig: the worn body as a weight source on SL's skeleton (its weights only:
+    // the body itself never leaves the viewer); "" or an error
+    std::string bodyWeightSource(MGCreatorDae::File& out);
+    // a rigged file opened in Creator Lab (to wear it on your avatar, fit, drape)
+    LLSD openFile(const std::string& path);
 }
 
 #endif // MG_PHONECREATOR_H

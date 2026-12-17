@@ -324,7 +324,8 @@ namespace
         if (c == "hello")
         {
             j.answer(LLSD().with("ok", true).with("protocol", PROTOCOL).with("viewer", LLVersionInfo::instance().getChannelAndVersion())
-                           .with("loggedIn", loggedIn()).with("open", MGPhoneMeshLab::isOpen()));
+                           .with("loggedIn", loggedIn()).with("open", MGPhoneMeshLab::isOpen())
+                           .with("features", MGPhoneMeshLab::features()));
             return true;
         }
         if (!loggedIn()) { j.answer(fail("not_logged_in: log in to Second Life in the MasterGate Viewer first")); return true; }

@@ -48,7 +48,8 @@
 //   mlab_ui {reset, top, bottom, right}   panel layout
 //   mlab_ai {do, ...}            commands for the Claude bridge (objects by name, metres, degrees): scene,
 //                                catalog, add, set, duplicate, delete, modifiers, select, frame, join, mesh,
-//                                run, loft
+//                                run, loft, sculpt, paint, rig
+//   mlab_rig {op, ...}           Rig: start, guess, marker, fit, bind, joint, test, weight tools, export, check
 // Texturing (PBR):
 //   mlab_lib {q, cat, page, per}  the material library (folders of PBR maps): items with thumbnails
 //   mlab_lib_dir {what: add | remove | rescan, path}   library folders (add opens a folder picker)
@@ -74,6 +75,9 @@ namespace MGPhoneMeshLab
     // watchdog would close it when only Claude drives it)
     bool isOpen();
     void keepAlive();
+    // what this viewer's Mesh Lab offers beyond the first release ({rig: true}); the page and the
+    // bridge show those tools only when they are here
+    LLSD features();
     // the viewer quits normally (LLAppViewer::cleanup): unsaved work autosaved, the session lock
     // removed. A freeze or crash leaves the lock, and the next start keeps that session in the
     // projects instead of reopening it

@@ -21,6 +21,11 @@
 
 #include "mgphonemeshlab.h"
 #include "mgmeshcore.h"
+#include "mgmeshrig.h"            // rigging: markers, the SL skeleton, weights, the rigged upload
+#include "mgrig.h"                // rigged COLLADA writer
+#include "mgcreatordae.h"
+#include "mgphonecreator.h"        // Rig: your body as a weight source, Try on in Creator Lab
+#include "llanimationstates.h"
 
 #include <algorithm>
 #include <cmath>
@@ -97,6 +102,7 @@
 #include <atomic>
 #include <chrono>
 #include <thread>
+#include <mutex>
 #include "mgtextools.h"            // texture tools: tileable, normal from height, colour adjust, patterns, legacy maps
 #include "mgmeshpaint.h"           // 3D painting
 #include "mgmeshsculpt.h"          // sculpting: brushes, mask, filters, voxel remesh, decimate
@@ -127,6 +133,7 @@ namespace
     using MGMesh::V3;
     using MGMesh::Mesh;
     namespace MM = MGMesh;
+    namespace MR = MGMesh::Rig;
 
     void push(const LLSD& ev)
     {
@@ -152,6 +159,100 @@ namespace
     const LLColor4 C_AX[3] = { LLColor4(0.95f, 0.32f, 0.36f, 1.f), LLColor4(0.45f, 0.85f, 0.30f, 1.f), LLColor4(0.32f, 0.58f, 1.f, 1.f) };
 
     // ------------------------------------------------------------------ the scene
+    // <MG> a rig on an object: markers, the fitted skeleton, the weights (copy on write: undo
+    // snapshots share it; the mutable fields are caches the weight carry keeps up to date)
+    struct RigObj
+    {
+        unsigned sets = MGMesh::Rig::SET_HANDS;
+        S32 fingers = 5;
+        bool faceWeights = false;
+        bool keepProportions = true;   // joint positions; false: the mesh takes Second Life's shape
+        bool fitted = false;           // weights on the collision volumes too (shape sliders)
+        F32 fittedShare = 0.5f;
+        bool animesh = false;
+        S32 body = MGMesh::Rig::BODY_HUMANOID;   // what the markers mean, the guess, the pose after binding
+        bool rigid = false;                      // each separate part follows one bone (robots)
+        MGMesh::Rig::Frame frame;
+        MGMesh::Rig::Points markers;   // object space
+        MGMesh::Rig::Points joints;    // rig space
+        MGMesh::Rig::Skin skin;        // weights per point
+        S32 stage = 0;                 // 0 markers, 1 skeleton fitted, 2 bound
+        std::vector<std::string> notes;
+        bool stalePos = false;                        // markers or joints moved after binding (Bind again follows them)
+        mutable U64 topo = 0;                         // the faces the weights belong to
+        mutable std::vector<MGMesh::V3> bindPos;      // the points (rig space) and triangles the weights were carried with
+        mutable std::vector<MGMesh::Rig::Tri> bindTris;
+        mutable U32 ver = 0;                          // the object version the weights match
+    };
+
+    enum { RT_MARKER = 0, RT_JOINT, RT_PAINT, RT_ERASE, RT_SMOOTH, RT_COUNT };
+    const char* RT_NAMES[RT_COUNT] = { "Markers", "Joints", "Paint", "Erase", "Smooth" };
+    const char* RT_KEYS[RT_COUNT] = { "M", "J", "B", "E", "S" };
+    const char* RT_TIPS[RT_COUNT] = { "Click a marker (Shift: several), drag it or its gizmo onto the joint", "Click a bone (Shift: several), drag its ball or the gizmo",
+                                      "Paint the selected bone's weight", "Take the selected bone's weight away", "Even the weights out under the brush" };
+
+    struct RigJob
+    {
+        std::atomic<float> progress{ 0.f };
+        std::atomic<bool> cancel{ false }, done{ false };
+        U32 objId = 0, objVer = 0;
+        U64 topo = 0;
+        std::vector<V3> P;
+        std::vector<MR::Tri> T;
+        MR::Points joints;
+        MR::BindOptions bo;
+        MR::Skin out;
+        std::string err;
+        bool ok = false;
+    };
+
+    struct RigUI
+    {
+        S32 tool = RT_MARKER;
+        S32 body = MGMesh::Rig::BODY_HUMANOID;   // the body type for the next Start
+        std::string marker, bone;
+        bool sym = true, midpoint = true, showWeights = true;
+        bool gizRotate = false, gizChildren = true;   // the gizmo: turn (joints) instead of move; the joints below follow
+        std::set<std::string> sel;                  // the selected markers or joints (Shift+click adds)
+        bool posing = false;                        // Pose: bones turned by the gizmo bend the mesh (a preview)
+        U32 selObj = 0;                             // the object the selection, pose and test belong to
+        bool showAll = false;                       // every SL bone, not only the ones the mesh uses
+        std::map<std::string, LLQuaternion> pose;   // Pose: each bone's turn (rig space)
+        MGMesh::Rig::Points posedJoints;            // Pose: the joints where the turns put them
+        U32 poseVer = 0, posedVer = 0;
+        std::string hoverBone;
+        bool moved = false;                         // a press becomes a drag after 4 px
+        S32 pressX = 0, pressY = 0;
+        LLVector3 pressAgent;
+        std::map<std::string, MGMesh::V3> dragOrig; // the dragged handles as they were
+        std::set<std::string> dragMirror;           // of them, the other side's
+        F32 rPx = 36.f, strength = 0.35f;
+        // a drag (marker, joint) or a weight stroke
+        S32 drag = 0;                          // 1 marker, 2 joint, 3 stroke
+        std::string dragId;
+        std::shared_ptr<RigObj> stroke;        // the rig being painted (one undo step a stroke)
+        S32 mx = 0, my = 0;
+        bool over = false;
+        F32 mpp = 0.f;
+        LLVector3 hitAgent;
+        // binding
+        std::shared_ptr<RigJob> job;
+        // the test on your avatar
+        bool test = false;
+        LLUUID anim;
+        std::string animName;
+        U32 posedObj = 0;
+        std::vector<LLVector3> posed;
+        // the weight view's cache
+        const RigObj* wvRig = nullptr;
+        std::string wvBone;
+        std::vector<float> wv;
+        // neighbours for the smooth brush
+        U32 nbObj = 0, nbVer = 0;
+        std::vector<std::vector<int>> nb;
+    };
+    RigUI sRg;
+
     struct Obj
     {
         U32 id = 0;
@@ -181,6 +282,7 @@ namespace
         std::string stackErr;
         std::vector<std::string> stackNotes;
         S32 physHulls = 0;   // a <name>_PHYS object made as convex hulls: how many (its weight estimate)
+        std::shared_ptr<const RigObj> rig;   // Rig: the skeleton and weights
         Obj() { MM::SceneObject d; memcpy(col, d.colors, sizeof(col)); }
     };
 
@@ -1608,16 +1710,61 @@ namespace
     bool paintActive();                                      // painting is on (the mouse paints)
     // workspaces: what the top / bottom bars, the right panel and the right-click menu show
     // (the numbers stay as saved in ui.xml and sent by MG Phone; WS_ORDER is the order shown, Ctrl+1..7)
-    enum { WS_MODEL = 0, WS_UV = 1, WS_PAINT = 2, WS_MAT = 3, WS_SHIP = 4, WS_SCULPT = 5, WS_OPT = 6, WS_COUNT = 7 };
+    enum { WS_MODEL = 0, WS_UV = 1, WS_PAINT = 2, WS_MAT = 3, WS_SHIP = 4, WS_SCULPT = 5, WS_OPT = 6, WS_RIG = 7, WS_COUNT = 8 };
     S32 sWS = WS_MODEL;
-    const char* WS_NAMES[WS_COUNT] = { "Model", "UV", "Paint", "Materials", "Ship", "Sculpt", "Optimize" };
-    const char* WS_ICONS[WS_COUNT] = { "cube", "uvunwrap", "brush", "palette", "upload", "sculpt", "optimize" };
-    const char* WS_TIPS[WS_COUNT] = { "Model: shapes, edit mode, transforms (Ctrl+1)", "UV: seams, unwrap, the UV editor (Ctrl+4)",
-                                      "Paint: paint colour, roughness, metal, glow and height on the object in 3D (Ctrl+5)",
-                                      "Materials: the 8 faces, maps, presets, patterns, bake (Ctrl+6)", "Ship: land impact, preview in Second Life, upload (Ctrl+7)",
-                                      "Sculpt: brushes on the whole object like clay, mask, remesh, decimate (Ctrl+2)",
-                                      "Optimize: remesh, simplify, LODs and physics for Second Life (Ctrl+3)" };
-    const S32 WS_ORDER[WS_COUNT] = { WS_MODEL, WS_SCULPT, WS_OPT, WS_UV, WS_PAINT, WS_MAT, WS_SHIP };
+    const char* WS_NAMES[WS_COUNT] = { "Model", "UV", "Paint", "Materials", "Ship", "Sculpt", "Optimize", "Rig" };
+    const char* WS_ICONS[WS_COUNT] = { "cube", "uvunwrap", "brush", "palette", "upload", "sculpt", "optimize", "rig" };
+    const char* WS_TIPS[WS_COUNT] = { "Model: shapes, edit mode, transforms", "UV: seams, unwrap, the UV editor",
+                                      "Paint: paint colour, roughness, metal, glow and height on the object in 3D",
+                                      "Materials: the 8 faces, maps, presets, patterns, bake", "Ship: land impact, preview in Second Life, upload",
+                                      "Sculpt: brushes on the whole object like clay, mask, remesh, decimate",
+                                      "Optimize: remesh, simplify, LODs and physics for Second Life",
+                                      "Rig: markers, Second Life's skeleton, weights, a test on your avatar" };
+    bool rigOn();
+    // the workspaces in the order shown (Ctrl+1..): Rig only where the viewer has it on
+    S32 wsCount() { return rigOn() ? WS_COUNT : WS_COUNT - 1; }
+    S32 wsOrder(S32 i)
+    {
+        static const S32 withRig[WS_COUNT] = { WS_MODEL, WS_SCULPT, WS_OPT, WS_UV, WS_PAINT, WS_MAT, WS_RIG, WS_SHIP };
+        static const S32 noRig[WS_COUNT - 1] = { WS_MODEL, WS_SCULPT, WS_OPT, WS_UV, WS_PAINT, WS_MAT, WS_SHIP };
+        i = llclamp(i, 0, wsCount() - 1);
+        return rigOn() ? withRig[i] : noRig[i];
+    }
+    std::string wsTip(S32 w)
+    {
+        S32 pos = 0;
+        for (S32 i = 0; i < wsCount(); ++i) if (wsOrder(i) == w) pos = i + 1;
+        return std::string(WS_TIPS[llclamp(w, 0, WS_COUNT - 1)]) + " (Ctrl+" + std::to_string(pos) + ")";
+    }
+    // Rig (the code is further down, before the Claude commands)
+    void rigLeave();
+    S32 rigStep(const Obj* o);
+    void rigDropPending();   // another project: a bind, an import or a mapping under way is let go
+    void importAny(bool yUp);
+    LLSD rigExtra(const std::string& op, Obj& o, const LLSD& a);
+    std::vector<MR::Issue> rigIssues(const Obj& o);
+    bool mapOn();
+    bool importBusy();
+    LLSD mapLLSD();
+    LLSD mapCmd(const std::string& op, const LLSD& a);
+    void mapOverlay();
+    bool mapMouse(S32 x, S32 y);
+    std::string rigCrumb();
+    std::string rigHint();
+    LLSD rigCmd(const LLSD& a);
+    LLSD rigLLSD();
+    const std::vector<float>* rigWeightsFor(const Obj& o);
+    const std::vector<LLVector3>* rigPosedFor(const Obj& o);
+    void rigHeat(F32 w, F32& r, F32& g, F32& b);
+    void rigOverlay();
+    bool rigMouse(int ev, S32 x, S32 y, MASK mask);
+    bool rigKey(KEY key, MASK mask);
+    void rigIdle();
+    void rigSync();
+    void rigExport(Obj& o, bool upload);
+    std::string rigToText(const RigObj& r);
+    std::shared_ptr<RigObj> rigFromText(const std::string& t, const Obj& o);
+    std::vector<std::string> rigAnimList();
     void setWorkspace(S32 ws);
 
     // ------------------------------------------------------------------ Optimize: remesh, simplify, LODs, physics
@@ -2123,6 +2270,7 @@ namespace
 
     void worldVerts(const Obj& o, std::vector<LLVector3>& W)
     {
+        if (const std::vector<LLVector3>* posed = rigPosedFor(o)) { W = *posed; return; }   // Rig: the test on your avatar
         W.resize(o.mesh.p.size());
         const LLVector3 org = originAgent(o);
         for (size_t i = 0; i < o.mesh.p.size(); ++i) W[i] = org + L3(o.mesh.p[i]) * o.rot;
@@ -3800,6 +3948,7 @@ namespace
             // the preview (pulled towards the eye so it shows over the preview's own copy)
             const bool paintDraw = paintDrawsObj(o.id);
             const std::vector<float>* smask = sculptMaskFor(o);   // Sculpt: the masked points drawn darker
+            const std::vector<float>* rwv = rigWeightsFor(o);     // Rig: the selected bone's weights as colours
             if (!sPreviewDrawn || paintDraw)
             {
                 LLGLDepthTest depth(GL_TRUE, sL.xray ? GL_FALSE : GL_TRUE);
@@ -3850,6 +3999,13 @@ namespace
                             {
                                 const F32 mk = (*smask)[static_cast<size_t>(c.tris[t][static_cast<size_t>(k)])];
                                 if (mk > 0.f) { const F32 dk = 1.f - 0.68f * llmin(mk, 1.f); r *= dk; g *= dk; b *= dk; }
+                            }
+                            if (rwv)
+                            {
+                                F32 hr, hg, hb;
+                                rigHeat((*rwv)[static_cast<size_t>(c.tris[t][static_cast<size_t>(k)])], hr, hg, hb);
+                                const F32 lit = 0.35f + 0.65f * llmin(sh, 1.f);
+                                r = hr * lit; g = hg * lit; b = hb * lit;
                             }
                             if (uvc && (showChecker || texd) && t * 6 + 5 < uvc->uvs.size())
                             {
@@ -4159,6 +4315,7 @@ namespace
         }
         paintOverlay();
         sculptOverlay();
+        rigOverlay();
         quvOverlay();
         curveOverlay();
         lodOverlay();
@@ -4221,6 +4378,7 @@ namespace
             if (curveMouse(0, x, y, mask)) { setMouseCapture(true); return true; }
             if (paintMouse(0, x, y, mask)) { setMouseCapture(true); return true; }
             if (sculptMouse(0, x, y, mask)) { setMouseCapture(true); return true; }
+            if (rigMouse(0, x, y, mask)) { setMouseCapture(true); return true; }
             if (quvMouse(0, x, y, mask)) { setMouseCapture(true); return true; }
             if (sC.on)
             {
@@ -4291,6 +4449,7 @@ namespace
             if (curveMouse(1, x, y, mask)) return true;
             if (paintMouse(1, x, y, mask)) return true;
             if (sculptMouse(1, x, y, mask)) return true;
+            if (rigMouse(1, x, y, mask)) return true;
             if (quvMouse(1, x, y, mask)) return true;
             if (sC.on)
             {
@@ -4339,6 +4498,7 @@ namespace
             if (curveMouse(2, x, y, mask)) { setMouseCapture(false); return true; }
             if (paintMouse(2, x, y, mask)) { setMouseCapture(false); return true; }
             if (sculptMouse(2, x, y, mask)) { setMouseCapture(false); return true; }
+            if (rigMouse(2, x, y, mask)) { setMouseCapture(false); return true; }
             if (quvMouse(2, x, y, mask)) { setMouseCapture(false); return true; }
             if (sC.on) { sC.paint = false; return true; }
             if (sSS.on) { seamEnd(); setMouseCapture(false); return true; }
@@ -4471,6 +4631,7 @@ namespace
             curveMouse(3, 0, 0, 0);
             paintMouse(3, 0, 0, 0);
             sculptMouse(3, 0, 0, 0);
+            rigMouse(3, 0, 0, 0);
             quvMouse(3, 0, 0, 0);
             if (sC.on) { sC.on = false; sC.paint = false; sL.hint.clear(); }
             if (sSS.on) seamEnd();
@@ -4573,6 +4734,17 @@ namespace
             icon("cube", cx, cy, LLColor4(c.mV[0], c.mV[1], c.mV[2], c.mV[3] * 0.6f));
             static const S32 pts[7][2] = { { 0, 8 }, { -7, 4 }, { 7, 4 }, { -7, -4 }, { 7, -4 }, { 0, -8 }, { 0, 0 } };
             for (const auto& q : pts) gl_rect_2d(cx + q[0] - 1, cy + q[1] + 2, cx + q[0] + 2, cy + q[1] - 1, c, true);
+        }
+        else if (id == "rig")
+        {
+            // a figure with its joints
+            gl_circle_2d((F32)cx, (F32)(cy + 6), 2.5f, 10, false);
+            gl_line_2d(cx, cy + 3, cx, cy - 3, c);
+            gl_line_2d(cx - 7, cy + 1, cx + 7, cy + 1, c);
+            gl_line_2d(cx, cy - 3, cx - 4, cy - 9, c);
+            gl_line_2d(cx, cy - 3, cx + 4, cy - 9, c);
+            static const S32 jt[3][2] = { { -7, 1 }, { 7, 1 }, { 0, -3 } };
+            for (const auto& q : jt) gl_rect_2d(cx + q[0] - 1, cy + q[1] + 1, cx + q[0] + 2, cy + q[1] - 2, c, true);
         }
         else if (id == "optimize")
         {
@@ -4829,6 +5001,7 @@ namespace
         case WS_MAT: return id == "scene" || id == "mat" || id == "textools" || id == "shade";
         case WS_SHIP: return id == "scene" || id == "sl";
         case WS_SCULPT: return id == "scene" || id == "sculpt" || id == "shade";
+        case WS_RIG: return id == "scene" || id == "rig" || id == "rig_joints" || id == "rig_weights" || id == "rig_test" || id == "rig_out" || id == "rig_opts" || id == "shade";
         case WS_OPT: return id == "scene" || id == "opt_mesh" || id == "opt_lod" || id == "last";
         default: return id == "scene" || id == "xf" || id == "last" || id == "snap" || id == "shade";
         }
@@ -4874,6 +5047,7 @@ namespace
                 if (sSc.maskAny && sSc.objId == o->id) c += ", masked";
             }
         }
+        else if (sWS == WS_RIG) c += rigCrumb();
         else if (sWS == WS_OPT)
         {
             const Obj* o = activeObj();
@@ -4933,6 +5107,7 @@ namespace
             if (o->mesh.p.size() < 400) return "Few points: Subdivide or Remesh (bottom bar) first, so the brushes have points to move. Then drag on the object.";
             return "Drag: sculpt   Ctrl: the other way   Shift: smooth   F / Shift+F: size / strength   X C V I S T P G K M: brushes   Right-click: all brushes";
         }
+        case WS_RIG: return rigHint();
         case WS_OPT:
         {
             const Obj* o = activeObj();
@@ -5305,11 +5480,11 @@ namespace
             {
                 const bool hasObj = !sL.objs.empty();
                 // the workspaces: each one shows only its own tools in the bars, the panel and the right-click menu
-                for (int wi = 0; wi < WS_COUNT; ++wi)
+                for (int wi = 0; wi < wsCount(); ++wi)
                 {
-                    const S32 w = WS_ORDER[wi];
+                    const S32 w = wsOrder(wi);
                     E e;
-                    e.ic = WS_ICONS[w]; e.label = WS_NAMES[w]; e.on = sWS == w; e.tip = WS_TIPS[w]; e.ws = true;
+                    e.ic = WS_ICONS[w]; e.label = WS_NAMES[w]; e.on = sWS == w; e.tip = wsTip(w); e.ws = true;
                     e.fn = [w](MASK) { setWorkspace(w); };
                     e.w = font()->getWidth(e.label) + 36;
                     es.push_back(e);
@@ -5317,15 +5492,15 @@ namespace
                 sep();
                 // the same three on every workspace: object mode, edit mode, the real Second Life preview
                 {
-                    const bool modal = sWS == WS_PAINT || sWS == WS_SCULPT;   // these have their own way of working on the object
+                    const bool modal = sWS == WS_PAINT || sWS == WS_SCULPT || sWS == WS_RIG;   // these have their own way of working on the object
                     btn("objmode", "", !sL.edit && !modal, true, "Object mode: whole objects (Tab)", [](MASK)
                         {
-                            if (sWS == WS_PAINT || sWS == WS_SCULPT) setWorkspace(WS_MODEL);
+                            if (sWS == WS_PAINT || sWS == WS_SCULPT || sWS == WS_RIG) setWorkspace(WS_MODEL);
                             setEdit(false);
                         });
                     btn("editmode", "", sL.edit, hasObj, "Edit mode: points, edges, faces (Tab, or double-click an object). From Sculpt, Paint, Optimize or Ship: back to Model first", [](MASK)
                         {
-                            if (sWS == WS_PAINT || sWS == WS_SCULPT || sWS == WS_OPT || sWS == WS_SHIP) setWorkspace(WS_MODEL);
+                            if (sWS == WS_PAINT || sWS == WS_SCULPT || sWS == WS_OPT || sWS == WS_SHIP || sWS == WS_RIG) setWorkspace(WS_MODEL);
                             setEdit(true);
                         });
                     btn("preview", "", previewIsOn(), hasObj, previewIsOn() ? "Stop the Second Life preview (the box Mesh Lab rezzed is deleted)" :
@@ -5423,6 +5598,65 @@ namespace
                     for (int k = 0; k < 3; ++k)
                         btn(k == 0 ? "mirror" : "", k == 0 ? "X" : ax[k], (sSc.set.sym & (1 << k)) != 0, true, std::string("Symmetry across the object's ") + ax[k] + " (both sides sculpted at once)",
                             [k](MASK) { MGPhoneMeshLab::runCommand("mlab_sculpt", LLSD().with("sym", sSc.set.sym ^ (1 << k))); });
+                }
+                else if (sWS == WS_RIG)
+                {
+                    const Obj* ro = activeObj();
+                    const S32 stage = ro && ro->rig ? ro->rig->stage : -1;
+                    auto rc = [](const LLSD& a) { return std::function<void(MASK)>([a](MASK) { MGPhoneMeshLab::runCommand("mlab_rig", a); }); };
+                    if (mapOn())
+                    {
+                        // a file waits for its rig: the choice, nothing else
+                        btn("rig", "Apply mapping", true, mapLLSD()["root"].asBoolean(), "Rig it with its own skeleton mapped to Second Life's", rc(LLSD().with("op", "map_apply")));
+                        btn("", "Use markers", false, true, "Ignore its skeleton: joint markers, then automatic weights", rc(LLSD().with("op", "map_markers")));
+                        btn("", "No rig", false, true, "Keep it as a still mesh", rc(LLSD().with("op", "map_still")));
+                    }
+                    else
+                    {
+                        // the five steps: done (+), the one you are on (lit), the locked ones dimmed (keys 1-5)
+                        const S32 cur = rigStep(ro);
+                        static const char* SN[5] = { "Markers", "Fit", "Bind", "Test", "Fix" };
+                        static const char* ST[5] = { "Markers on the joints (1)", "Fit Second Life's skeleton to the markers (2)", "Automatic weights (3)",
+                                                     "Your avatar moves it: pick a motion (4, T)", "Weight brushes: Paint, Erase, Smooth (5)" };
+                        for (S32 i = 0; i < 5; ++i)
+                        {
+                            const bool done = stage >= 0 && ((i == 0 && stage >= 1) || (i == 1 && stage >= 1) || (i == 2 && stage >= 2));
+                            const bool open = i == 0 ? ro != nullptr : (i <= 2 ? stage >= 0 : stage >= 2);
+                            const std::string lab = (done && i != cur ? std::string("+ ") : std::to_string(i + 1) + " ") + (i == 0 && stage < 0 ? "Start" : SN[i]);
+                            btn("", lab, i == cur, open && !(i == 2 && sRg.job), ST[i], rc(LLSD().with("step", i)));
+                        }
+                        sep();
+                        // the step's own tools
+                        if (cur == 0 || sRg.tool == RT_MARKER)
+                        {
+                            btn("mirror", "", sRg.sym, stage >= 0, "Symmetry: the other side's marker follows", rc(LLSD().with("sym", !sRg.sym)));
+                            btn("", "Midpoint", sRg.midpoint, stage >= 0, "A dragged marker goes into the middle of the limb", rc(LLSD().with("midpoint", !sRg.midpoint)));
+                            btn("", "Next (N)", false, stage >= 0, "Select the next marker to place", rc(LLSD().with("op", "next_marker")));
+                        }
+                        else if (sRg.tool == RT_JOINT)
+                        {
+                            btn("", "Edit", !sRg.posing, stage >= 1, "Edit joints: move and turn them inside the mesh (J)", rc(LLSD().with("posing", false).with("tool", (S32)RT_JOINT)));
+                            btn("", "Pose", sRg.posing, stage >= 2, "Pose: turn bones, the mesh bends (P)", rc(LLSD().with("posing", !sRg.posing)));
+                            btn("mirror", "", sRg.sym, true, "Symmetry: the other side's joint follows", rc(LLSD().with("sym", !sRg.sym)));
+                            btn("", "Children", sRg.gizChildren, true, "The joints below follow (C)", rc(LLSD().with("gizChildren", !sRg.gizChildren)));
+                            btn("", "All bones", sRg.showAll, true, "Every Second Life bone (A)", rc(LLSD().with("showAll", !sRg.showAll)));
+                        }
+                        else if (sRg.test)
+                        {
+                            static const char* QM[5] = { "Walk", "Run", "Sit", "Dance 1", "Wave" };
+                            for (const char* m : QM) btn("", m, sRg.animName == m, true, std::string("Your avatar plays: ") + m, rc(LLSD().with("op", "test").with("anim", m)));
+                            btn("", "Stop", false, true, "End the test (Esc)", rc(LLSD().with("op", "test").with("on", false)));
+                        }
+                        else
+                        {
+                            for (S32 t = RT_PAINT; t < RT_COUNT; ++t)
+                                btn("", RT_NAMES[t], sRg.tool == t, stage >= 2, std::string(RT_NAMES[t]) + " (" + RT_KEYS[t] + "): " + RT_TIPS[t], rc(LLSD().with("tool", t)));
+                            btn("", "Size " + std::to_string(ll_round(sRg.rPx)), false, true, "Brush size: [ ] (Shift+[ ] strength)", rc(LLSD().with("radius", sRg.rPx * 1.15f)));
+                            btn("", llformat("Strength %d%%", ll_round(sRg.strength * 100.f)), false, true, "Brush strength: Shift+[ ]", rc(LLSD().with("strength", llmin(1.f, sRg.strength + 0.1f))));
+                            btn("eye", "", sRg.showWeights, stage >= 2, "Show the bone's weights (W)", rc(LLSD().with("showWeights", !sRg.showWeights)));
+                            btn("", sRg.bone.empty() ? std::string("No bone") : sRg.bone, false, false, "The bone painted: Ctrl+click picks it under the mouse, Shift+click by its shape", nullptr);
+                        }
+                    }
                 }
                 else if (sWS == WS_MAT)
                 {
@@ -5724,6 +5958,43 @@ namespace
                         const bool can = activeObj() != nullptr && !bakeBusy();
                         btn("brush", "Start painting", "Bake the selected object into one texture set (1024 px) and paint on it; a painting made before on the same mesh comes back", can, run("mlab_paint_start", LLSD().with("size", 1024)));
                         btn("brush", "Start (2048)", "The same at 2048 px: sharper, 4x the memory", can, run("mlab_paint_start", LLSD().with("size", 2048)));
+                    }
+                }
+                else if (sWS == WS_RIG)
+                {
+                    const Obj* ro = activeObj();
+                    const S32 stage = ro && ro->rig ? ro->rig->stage : -1;
+                    const S32 cur = rigStep(ro);
+                    auto rop = [](const char* o) { return std::function<void(MASK)>([o](MASK) { MGPhoneMeshLab::runCommand("mlab_rig", LLSD().with("op", o)); }); };
+                    auto rcm = [](const LLSD& a) { return std::function<void(MASK)>([a](MASK) { MGPhoneMeshLab::runCommand("mlab_rig", a); }); };
+                    if (!mapOn())
+                    {
+                        if (stage < 0) btn("rig", "Start", "Markers from a first guess for the body type chosen in the panel", ro != nullptr, rop("start"));
+                        else if (cur == 0 || sRg.tool == RT_MARKER)
+                        {
+                            btn("history", "Guess again", "Place the markers again from the mesh's shape", true, rop("guess"));
+                            btn("mirror", "Mirror markers", "Copy the left markers to the right", true, rop("mirror_markers"));
+                            btn("rig", "Fit", "Fit Second Life's skeleton to the markers", true, rop("fit"));
+                        }
+                        else if (sRg.tool == RT_JOINT)
+                        {
+                            btn("rig", "Fit again", "The joints back onto the markers", true, rop("fit"));
+                            btn("history", "Reset pose", "Back to the rest pose", sRg.posing, rcm(LLSD().with("poseReset", true)));
+                            btn("eye", "Pose", "Turn bones, the mesh bends (P)", stage >= 2, rcm(LLSD().with("posing", !sRg.posing)), sRg.posing);
+                        }
+                        else
+                        {
+                            btn("relax", "Smooth all", "Smooth all the weights a little", stage >= 2, rop("smooth"));
+                            btn("add", "Fill gaps", "Points without weights take their neighbours'", stage >= 2, rop("fill"));
+                            btn("mirror", "Mirror weights", "The left side's weights copied to the right", stage >= 2, rop("mirror"));
+                            btn("fold", "Prune", "Drop weights under 5 percent", stage >= 2, rop("prune"));
+                        }
+                        sep();
+                        btn("rig", sRg.job ? "Binding..." : (stage >= 2 ? "Bind again" : "Bind"), "Automatic weights (your weight fixes are replaced)", stage >= 0 && !sRg.job, rop("bind"));
+                        btn("eye", "Test", "Your avatar moves it (T)", stage >= 2, rcm(LLSD().with("op", "test").with("on", !sRg.test)), sRg.test);
+                        sep();
+                        btn("save", "Export .dae", "Save the rigged object as COLLADA for the uploader", stage >= 2, rop("export"));
+                        btn("upload", "Upload", "Open the uploader with the rigged object", stage >= 2, rop("upload"));
                     }
                 }
                 else if (sWS == WS_SCULPT)
@@ -6525,6 +6796,180 @@ namespace
                         buttons(sm);
                         buttons({ Btn(ps["on"].asBoolean() ? "Pause" : "Paint again", "Esc pauses: the mouse edits the mesh again", true, run(ps["on"].asBoolean() ? "mlab_paint_stop" : "mlab_paint_start", LLSD())),
                                   Btn("Done", "Save and stop painting (the layers are kept for this mesh)", true, run("mlab_paint_close", LLSD())) });
+                    }
+                }
+                // ---- rigging: the flow, what to rig, the options, the bones, the check
+                if (o && section("rig", "Rig", "rig"))
+                {
+                    typedef std::tuple<std::string, std::string, bool, std::function<void(MASK)>> Btn;
+                    auto rc = [](const LLSD& a) { return std::function<void(MASK)>([a](MASK) { MGPhoneMeshLab::runCommand("mlab_rig", a); }); };
+                    auto set = [](const char* k) { return std::function<void(F32, bool)>([k](F32 v, bool) { MGPhoneMeshLab::runCommand("mlab_rig", LLSD().with(k, v)); }); };
+                    const RigObj* rg = o->rig.get();
+                    const LLSD mp = mapLLSD();
+                    if (mp["on"].asBoolean())
+                    {
+                        // a file with a skeleton: map its bones, or rig it with markers, or keep it still
+                        if (visible(y, y - 28)) text(mp["file"].asString() + ": " + std::to_string((S32)mp["bones"].asInteger()) + " bones" +
+                                                     (mp["detected"].asString().empty() ? std::string(", not a rig Mesh Lab knows") : ", recognised as " + mp["detected"].asString()), L, y - 12, C_TXT, LLFontGL::LEFT, CW);
+                        y -= 30;
+                        label("Mapping", mp["preset"].asString(), C_TXT);
+                        label("Mapped / missing", std::to_string((S32)mp["mapped"].asInteger()) + " / " + std::to_string((S32)mp["unmapped"].asInteger()), (S32)mp["unmapped"].asInteger() ? C_WARN : C_TXT);
+                        if (!mp["sel"].asString().empty()) label(mp["sel"].asString(), mp["selSl"].asString().empty() ? std::string("its parent") : mp["selSl"].asString(), C_TXT);
+                        buttons({ Btn("Guess names", "Map every bone from its name (a rig no map knows)", true, rc(LLSD().with("op", "map_preset").with("name", "guess"))),
+                                  Btn("SL names", "The bones already have Second Life's names", true, rc(LLSD().with("op", "map_preset").with("name", "sl"))),
+                                  Btn("Unmap", "The selected bone's weight goes to its parent", !mp["sel"].asString().empty(), rc(LLSD().with("op", "map_set").with("bone", mp["sel"]).with("sl", ""))) });
+                        {
+                            std::vector<Btn> bt;
+                            for (S32 i = 0; i < MR::BODY_COUNT; ++i)
+                            {
+                                if (i == MR::BODY_CUSTOM) continue;
+                                bt.push_back(Btn(std::string((S32)mp["body"].asInteger() == i ? "> " : "") + MR::bodyDef(i).name, MR::bodyDef(i).tip, true, rc(LLSD().with("op", "map_options").with("body", i))));
+                                if (bt.size() == 2) { buttons(bt); bt.clear(); }
+                            }
+                            buttons(bt);
+                        }
+                        if ((S32)mp["body"].asInteger() == MR::BODY_HUMANOID)
+                            toggle("Into Second Life's T-pose", mp["tpose"].asBoolean(), "Arms and legs turned to Second Life's directions (animations made for avatars expect it)",
+                                   rc(LLSD().with("op", "map_options").with("tpose", !mp["tpose"].asBoolean())));
+                        if (visible(y, y - 28)) text("Click a joint in the 3D view; set its Second Life bone on MG Phone (Rig).", L, y - 12, C_DIM, LLFontGL::LEFT, CW);
+                        y -= 30;
+                        buttons({ Btn(mp["busy"].asBoolean() ? "Applying..." : "Apply mapping", "Rig it with this mapping (its weights kept)", mp["root"].asBoolean() && !mp["busy"].asBoolean(), rc(LLSD().with("op", "map_apply"))),
+                                  Btn("Use markers", "Rig it like a still mesh: joint markers, then automatic weights", true, rc(LLSD().with("op", "map_markers"))) });
+                        buttons({ Btn("Keep still", "No rig: keep the mesh only", true, rc(LLSD().with("op", "map_still"))), Btn("Cancel import", "Take the imported objects away", true, rc(LLSD().with("op", "map_cancel"))) });
+                        buttons({ Btn("Save this map", "Keep this mapping as a map of yours: it is offered for the next files", true, rc(LLSD().with("op", "map_save"))) });
+                    }
+                    else if (!rg)
+                    {
+                        if (visible(y, y - 28)) text("What is it? The markers, their names and the first guess follow the body type.", L, y - 12, C_DIM, LLFontGL::LEFT, CW);
+                        y -= 30;
+                        std::vector<Btn> bt;
+                        for (S32 i = 0; i < MR::BODY_COUNT; ++i)
+                        {
+                            bt.push_back(Btn(std::string(sRg.body == i ? "> " : "") + MR::bodyDef(i).name, MR::bodyDef(i).tip, true, rc(LLSD().with("bodyNext", i))));
+                            if (bt.size() == 2) { buttons(bt); bt.clear(); }
+                        }
+                        buttons(bt);
+                        buttons({ Btn("Start rigging", std::string("Markers for a ") + MR::bodyDef(sRg.body).name + ", from a first guess", true, rc(LLSD().with("op", "start"))) });
+                    }
+                    else
+                    {
+                        // where you are, and the step's own buttons
+                        static const char* STG[3] = { "Markers", "Skeleton fitted", "Bound" };
+                        label("Stage", STG[llclamp(rg->stage, 0, 2)], C_TXT);
+                        label("Body", MR::bodyDef(rg->body).name, C_TXT);
+                        if (rg->stage == 0 || sRg.tool == RT_MARKER)
+                        {
+                            const MR::MarkerDef* d = MR::markerDef(sRg.marker);
+                            if (d && visible(y, y - 28)) text(MR::markerLabel(*d, rg->body) + ": " + MR::markerTip(*d, rg->body), L, y - 12, C_ACC, LLFontGL::LEFT, CW);
+                            y -= 30;
+                            buttons({ Btn("Next marker (N)", "Select the next marker to place", true, rc(LLSD().with("op", "next_marker"))),
+                                      Btn("Guess", "Place the markers again from the mesh's shape", true, rc(LLSD().with("op", "guess"))),
+                                      Btn("Mirror L>R", "Copy the left markers to the right", true, rc(LLSD().with("op", "mirror_markers"))) });
+                            toggle("Symmetry", sRg.sym, "Moving a marker or a joint moves the other side's too", rc(LLSD().with("sym", !sRg.sym)));
+                            toggle("Midpoint", sRg.midpoint, "A dragged marker goes into the middle of the limb (its depth, when you let go)", rc(LLSD().with("midpoint", !sRg.midpoint)));
+                        }
+                        buttons({ Btn(rg->stage >= 1 ? "Fit again" : "2 Fit", "Fit Second Life's skeleton to the markers", true, rc(LLSD().with("op", "fit"))),
+                                  Btn(sRg.job ? "Binding..." : (rg->stage >= 2 ? "Bind again" : "3 Bind"), "Automatic weights (your weight fixes are replaced)", !sRg.job && rg->stage >= 0, rc(LLSD().with("op", "bind"))) });
+                        if (rg->stalePos && visible(y, y - 28)) text("Markers or joints moved since the weights were made: Bind again to follow them.", L, y - 12, C_WARN, LLFontGL::LEFT, CW);
+                        if (rg->stalePos) y -= 30;
+                    }
+                }
+                // the rig's other parts, each its own folding section
+                if (o && o->rig && !mapLLSD()["on"].asBoolean())
+                {
+                    typedef std::tuple<std::string, std::string, bool, std::function<void(MASK)>> Btn;
+                    auto rc = [](const LLSD& a) { return std::function<void(MASK)>([a](MASK) { MGPhoneMeshLab::runCommand("mlab_rig", a); }); };
+                    auto set = [](const char* k) { return std::function<void(F32, bool)>([k](F32 v, bool) { MGPhoneMeshLab::runCommand("mlab_rig", LLSD().with(k, v)); }); };
+                    const RigObj* rg = o->rig.get();
+                    if (rg->stage >= 1 && section("rig_joints", "Joints & pose", "rig"))
+                    {
+                        if (visible(y, y - 28)) text(sRg.posing ? "Pose: drag a ring to turn the bone, the mesh bends (a preview, nothing changes)"
+                                                                : "Edit joints: arrows / squares move a joint inside the mesh, rings turn the bones below it", L, y - 12, C_DIM, LLFontGL::LEFT, CW);
+                        y -= 30;
+                        buttons({ Btn(std::string(!sRg.posing && sRg.tool == RT_JOINT ? "> " : "") + "Edit joints (J)", "Move and turn joints inside the mesh (the mesh stays)", true, rc(LLSD().with("posing", false).with("tool", (S32)RT_JOINT))),
+                                  Btn(std::string(sRg.posing ? "> " : "") + "Pose (P)", "Turn bones and see the mesh bend with its weights", rg->stage >= 2, rc(LLSD().with("posing", !sRg.posing))),
+                                  Btn("Reset pose", "Back to the rest pose", sRg.posing, rc(LLSD().with("poseReset", true))) });
+                        label("Selected", sRg.sel.empty() ? std::string("click a bone (Shift: several)") : (sRg.sel.size() == 1 ? sRg.bone : std::to_string(sRg.sel.size()) + " bones"), C_TXT);
+                        toggle("Move children too (C)", sRg.gizChildren, "Moving a joint takes the joints below it along (a whole limb, finger or tail)", rc(LLSD().with("gizChildren", !sRg.gizChildren)));
+                        toggle("Show all bones (A)", sRg.showAll, "Every Second Life bone, not only the ones this mesh uses", rc(LLSD().with("showAll", !sRg.showAll)));
+                    }
+                    if (rg->stage >= 2 && section("rig_weights", "Weights", "brush"))
+                    {
+                        buttons({ Btn(std::string(sRg.tool == RT_PAINT ? "> " : "") + "Paint (B)", RT_TIPS[RT_PAINT], true, rc(LLSD().with("tool", (S32)RT_PAINT))),
+                                  Btn(std::string(sRg.tool == RT_ERASE ? "> " : "") + "Erase (E)", RT_TIPS[RT_ERASE], true, rc(LLSD().with("tool", (S32)RT_ERASE))),
+                                  Btn(std::string(sRg.tool == RT_SMOOTH ? "> " : "") + "Smooth (S)", RT_TIPS[RT_SMOOTH], true, rc(LLSD().with("tool", (S32)RT_SMOOTH))) });
+                        label("Bone", sRg.bone.empty() ? std::string("Ctrl+click the mesh") : sRg.bone, C_TXT);
+                        num1("Brush size (pixels)", "rg_r", sRg.rPx, 1.f, 4.f, 400.f, true, set("radius"));
+                        num1("Brush strength", "rg_s", sRg.strength, 0.02f, 0.01f, 1.f, false, set("strength"));
+                        toggle("Show weights (W)", sRg.showWeights, "The selected bone's weights as colours: blue none, red all", rc(LLSD().with("showWeights", !sRg.showWeights)));
+                        buttons({ Btn("Smooth all", "Smooth every weight a little", true, rc(LLSD().with("op", "smooth"))), Btn("Fill gaps", "Points without weights take their neighbours'", true, rc(LLSD().with("op", "fill"))),
+                                  Btn("Mirror L>R", "The left side's weights copied to the right", true, rc(LLSD().with("op", "mirror"))) });
+                        buttons({ Btn("Prune", "Drop weights under 5 percent", true, rc(LLSD().with("op", "prune"))), Btn("Limit 4", "At most 4 bones a point (Second Life's rule)", true, rc(LLSD().with("op", "limit"))),
+                                  Btn("From my body", "Your worn body's weights onto this mesh (only the weights)", true, rc(LLSD().with("op", "copy_body"))) });
+                        buttons({ Btn("From a devkit...", "A rigged .dae (a body devkit): its weights onto this mesh", true, rc(LLSD().with("op", "copy_devkit"))) });
+                    }
+                    if (rg->stage >= 2 && section("rig_test", "Test on your avatar", "eye"))
+                    {
+                        if (visible(y, y - 14)) text(sRg.test ? "Your avatar moves it now (Esc ends it)" : "Your avatar's skeleton moves the mesh: no upload", L, y - 11, C_DIM);
+                        y -= 15;
+                        std::vector<Btn> tr;
+                        tr.push_back(Btn(sRg.test ? "Stop (Esc)" : "Test (T)", "Your avatar's skeleton moves the mesh", true, rc(LLSD().with("op", "test").with("on", !sRg.test))));
+                        for (const auto& an : rigAnimList())
+                        {
+                            tr.push_back(Btn(std::string(sRg.animName == an ? "> " : "") + an, "Play this motion on your avatar", true, rc(LLSD().with("op", "test").with("anim", an))));
+                            if (tr.size() == 4) { buttons(tr); tr.clear(); }
+                        }
+                        buttons(tr);
+                    }
+                    if (rg->stage >= 2 && section("rig_out", "Check, convert, upload", "upload"))
+                    {
+                        const LLSD is = rigLLSD()["issues"];
+                        S32 errs = 0;
+                        for (const LLSD& i : llsd::inArray(is)) if (i["level"].asInteger() >= 2) ++errs;
+                        if (visible(y, y - 14)) text(is.size() ? (errs ? std::to_string(errs) + " to fix before uploading" : std::string("Ready: notes below")) : std::string("Ready for Second Life: nothing to fix"), L, y - 11, errs ? C_WARN : C_ACC);
+                        y -= 15;
+                        for (const LLSD& i : llsd::inArray(is))
+                        {
+                            const S32 lv = (S32)i["level"].asInteger();
+                            if (visible(y, y - 28)) text(i["text"].asString() + (i["fix"].asString().empty() ? std::string() : "  > " + i["fix"].asString()), L, y - 12, lv >= 2 ? C_WARN : (lv == 1 ? C_TXT : C_DIM), LLFontGL::LEFT, CW);
+                            y -= 30;
+                        }
+                        buttons({ Btn("Upload", errs ? "Fix the errors first" : "Open the uploader with the rigged object", errs == 0, rc(LLSD().with("op", "upload"))),
+                                  Btn("Export .dae", "Save the rigged object as COLLADA", true, rc(LLSD().with("op", "export"))),
+                                  Btn("Export glTF", "A skinned glTF (Y up) for other tools", true, rc(LLSD().with("op", "export_gltf"))) });
+                        buttons({ Btn("Try on in Creator Lab", "Open it in Creator Lab to wear, fit and drape on your avatar", true, rc(LLSD().with("op", "try_on"))) });
+                        if (visible(y, y - 14)) text("Convert", L, y - 11, C_DIM);
+                        y -= 15;
+                        buttons({ Btn(rg->fitted ? "Fitted: off" : "Fitted: on", rg->fitted ? "Weights back on the bones only" : "Weights onto the collision volumes too (shape sliders)", true, rc(LLSD().with("op", rg->fitted ? "from_fitted" : "to_fitted"))),
+                                  (rg->sets & MR::SET_HANDS) ? Btn("Classic hands", "The finger bones' weights onto the wrists (no Bento hands)", true, rc(LLSD().with("op", "hands_classic")))
+                                                              : Btn("Bento hands", "Finger bones added: the hands' points share their weight with the fingers", true, rc(LLSD().with("op", "hands_bento"))),
+                                  Btn("Face off", "The face bones' weights onto the head", (rg->sets & MR::SET_FACE) != 0, rc(LLSD().with("op", "face_off"))) });
+                        if (rg->body == MR::BODY_HUMANOID && rg->keepProportions)
+                            buttons({ Btn("To Second Life's shape", "The mesh takes SL's proportions: no joint positions needed, the shape sliders apply", true, rc(LLSD().with("op", "to_sl_shape"))) });
+                    }
+                    if (section("rig_opts", "Rig options", "cube"))
+                    {
+                        static const struct { unsigned s; const char* n; const char* tip; } SETS[] = {
+                            { MR::SET_HANDS, "Hands", "Finger bones (Bento)" }, { MR::SET_FACE, "Face", "Bento face bones (weighted with Face weights)" },
+                            { MR::SET_TAIL, "Tail", "Six tail bones" }, { MR::SET_WINGS, "Wings", "Bento wing bones" },
+                            { MR::SET_HIND, "Hind legs", "Four-legged creatures" }, { MR::SET_GROIN, "Groin", "The groin bone" } };
+                        std::vector<Btn> row;
+                        for (const auto& st : SETS)
+                        {
+                            const bool on = (rg->sets & st.s) != 0;
+                            row.push_back(Btn(std::string(on ? "[x] " : "") + st.n, st.tip, true, rc(LLSD().with("sets", (S32)(rg->sets ^ st.s)))));
+                            if (row.size() == 3) { buttons(row); row.clear(); }
+                        }
+                        buttons(row);
+                        if (rg->sets & MR::SET_HANDS) num1("Fingers per hand", "rg_fi", (F32)rg->fingers, 1.f, 0.f, 5.f, true, set("fingers"));
+                        if (rg->body == MR::BODY_HUMANOID) toggle("Keep my proportions", rg->keepProportions, "On: the character keeps its own sizes (tick Include joint positions at upload). Off: it takes Second Life's shape and the shape sliders work",
+                               rc(LLSD().with("keepProportions", !rg->keepProportions)));
+                        toggle("Rigid parts", rg->rigid, "Each separate piece follows one bone, all of it (robots, armour plates, machines)", rc(LLSD().with("rigid", !rg->rigid)));
+                        toggle("Fitted mesh", rg->fitted, "Weights on the collision volumes too: the mesh follows the wearer's shape sliders", rc(LLSD().with("fitted", !rg->fitted)));
+                        if (rg->sets & MR::SET_FACE) toggle("Face weights", rg->faceWeights, "Weight the face bones (expressions); off: the head moves as one", rc(LLSD().with("faceWeights", !rg->faceWeights)));
+                        toggle("Animesh", rg->animesh, "For an animated object instead of a wearable (the check adds Animesh's rules)", rc(LLSD().with("animesh", !rg->animesh)));
+                        num1("Facing (degrees)", "rg_fc", rg->frame.facing, 5.f, -180.f, 180.f, false, set("facing"));
+                        buttons({ Btn("Remove rig", "Take the rig off this object", true, rc(LLSD().with("op", "remove"))) });
                     }
                 }
                 // ---- sculpting: the brushes, their settings, symmetry, mask, filters, detail
@@ -7671,6 +8116,49 @@ namespace
                 A(sR.all, std::string("Phys: ") + PH_NAMES[k], "", "cube", ocmd(LLSD().with("phys", k)), true, sOpt.phys == k, true, "The physics shape sent with the mesh");
             A(sR.all, "Send LODs", "", "upload", ocmd(LLSD().with("useLods", !sOpt.useLods)), true, sOpt.useLods, true, "Upload these LODs (off: the uploader makes its own)");
         }
+        else if (sWS == WS_RIG)
+        {
+            sR.title = "Rig";
+            const Obj* ro = activeObj();
+            const S32 stage = ro && ro->rig ? ro->rig->stage : -1;
+            const S32 cur = rigStep(ro);
+            auto rc = [](const LLSD& a) { return std::function<void()>([a]() { MGPhoneMeshLab::runCommand("mlab_rig", a); }); };
+            // inner: the five steps and the two tools you switch most
+            static const char* SN[5] = { "Markers", "Fit", "Bind", "Test", "Fix" };
+            for (S32 i = 0; i < 5; ++i)
+                A(sR.inner, i == 0 && stage < 0 ? "Start" : SN[i], std::to_string(i + 1), "rig", rc(LLSD().with("step", i)),
+                  i == 0 ? ro != nullptr : (i <= 2 ? stage >= 0 : stage >= 2), i == cur, false, "Step " + std::to_string(i + 1));
+            A(sR.inner, "Joints", "J", "move", rc(LLSD().with("tool", (S32)RT_JOINT).with("posing", false)), stage >= 1, sRg.tool == RT_JOINT && !sRg.posing, false, RT_TIPS[RT_JOINT]);
+            A(sR.inner, "Pose", "P", "eye", rc(LLSD().with("posing", !sRg.posing)), stage >= 2, sRg.posing, true, "Turn bones, the mesh bends (a preview)");
+            // outer: what the step needs
+            if (cur == 0 || sRg.tool == RT_MARKER)
+            {
+                A(sR.all, "Next marker", "N", "rig", rc(LLSD().with("op", "next_marker")), stage >= 0, false, false, "Select the next marker to place");
+                A(sR.all, "Guess again", "", "history", rc(LLSD().with("op", "guess")), stage >= 0, false, false, "Place the markers again from the mesh's shape");
+                A(sR.all, "Mirror markers", "", "mirror", rc(LLSD().with("op", "mirror_markers")), stage >= 0, false, false, "Copy the left markers to the right");
+                A(sR.all, "Midpoint", "", "", rc(LLSD().with("midpoint", !sRg.midpoint)), true, sRg.midpoint, true, "A dragged marker goes into the middle of the limb");
+            }
+            if (stage >= 1)
+            {
+                A(sR.all, "Children", "C", "", rc(LLSD().with("gizChildren", !sRg.gizChildren)), true, sRg.gizChildren, true, "The joints below follow a moved joint");
+                A(sR.all, "All bones", "A", "", rc(LLSD().with("showAll", !sRg.showAll)), true, sRg.showAll, true, "Every Second Life bone");
+                A(sR.all, "Reset pose", "", "history", rc(LLSD().with("poseReset", true)), sRg.posing, false, false, "Back to the rest pose");
+            }
+            A(sR.all, "Symmetry", "", "mirror", rc(LLSD().with("sym", !sRg.sym)), true, sRg.sym, true, "The other side follows");
+            if (stage >= 2)
+            {
+                for (S32 t = RT_PAINT; t < RT_COUNT; ++t)
+                    A(sR.all, RT_NAMES[t], RT_KEYS[t], t == RT_PAINT ? "brush" : (t == RT_ERASE ? "delete" : "relax"), rc(LLSD().with("tool", t).with("posing", false)), true, sRg.tool == t, false, RT_TIPS[t]);
+                A(sR.all, "Weights view", "W", "eye", rc(LLSD().with("showWeights", !sRg.showWeights)), true, sRg.showWeights, true, "The bone's weights as colours");
+                A(sR.all, "Smooth all", "", "relax", rc(LLSD().with("op", "smooth")), true, false, false, "Smooth all the weights a little");
+                A(sR.all, "Mirror weights", "", "mirror", rc(LLSD().with("op", "mirror")), true, false, false, "The left side's weights copied to the right");
+                A(sR.all, "Fill gaps", "", "add", rc(LLSD().with("op", "fill")), true, false, false, "Points without weights take their neighbours'");
+                for (const auto& an : rigAnimList())
+                    A(sR.all, an, "", "eye", rc(LLSD().with("op", "test").with("anim", an)), true, sRg.animName == an, false, "Test with this motion on your avatar");
+                A(sR.all, "Export .dae", "", "save", rc(LLSD().with("op", "export")), true, false, false, "The rigged COLLADA file");
+                A(sR.all, "Upload", "", "upload", rc(LLSD().with("op", "upload")), true, false, false, "Open the uploader with the rigged object");
+            }
+        }
         else if (sWS == WS_SCULPT)
         {
             namespace SC = MM::Sculpt;
@@ -7840,7 +8328,7 @@ namespace
     void radialActivate(S32 ring, S32 idx)
     {
         if (ring == 0 || ring == 1) radialChoose(ring, idx);
-        else if (ring == 5) { setWorkspace(WS_ORDER[llclamp(idx, 0, WS_COUNT - 1)]); sR.page = 0; radialBuild(); radialClamp(); }
+        else if (ring == 5) { setWorkspace(wsOrder(idx)); sR.page = 0; radialBuild(); radialClamp(); }
         else if (ring == 7) { sR.page += idx ? 1 : -1; radialBuild(); }
         else if (ring == 6) radialClose();
     }
@@ -8099,12 +8587,12 @@ namespace
             // the workspaces below, then what the hovered item does
             sR.pills.clear();
             S32 tw = 0;
-            for (int w = 0; w < WS_COUNT; ++w) tw += font()->getWidth(WS_NAMES[w]) + 18 + 4;
+            for (int wi = 0; wi < wsCount(); ++wi) tw += font()->getWidth(WS_NAMES[wsOrder(wi)]) + 18 + 4;
             S32 px = (S32)cx - tw / 2;
             const S32 pyB = ll_round(cy - R - 16.f);
-            for (int wi = 0; wi < WS_COUNT; ++wi)
+            for (int wi = 0; wi < wsCount(); ++wi)
             {
-                const S32 w = WS_ORDER[wi];
+                const S32 w = wsOrder(wi);
                 const S32 ww = font()->getWidth(WS_NAMES[w]) + 18;
                 const LLRect r(px, pyB + 9, px + ww, pyB - 9);
                 sR.pills.push_back(r);
@@ -8122,7 +8610,7 @@ namespace
             else if (sR.hRing == 2) info = "Hue: click or drag (saturation and brightness kept)";
             else if (sR.hRing == 3) info = "Brush size: drag along the arc ([ ] and Shift+wheel too)";
             else if (sR.hRing == 4) info = "Hardness: soft to hard edge";
-            else if (sR.hRing == 5) info = std::string("Switch to ") + WS_TIPS[WS_ORDER[llclamp(sR.hIdx, 0, WS_COUNT - 1)]];
+            else if (sR.hRing == 5) info = std::string("Switch to ") + wsTip(wsOrder(sR.hIdx));
             else if (sR.inner.empty()) info = sWS == WS_MAT ? "Select an object first." : "Nothing here yet.";
             else info = sR.held ? "Drag onto an item and let go, or click one. Esc closes." : "Click an item. Wheel / Tab: the next page. Esc or right-click closes.";
             const S32 iw = llmin(font()->getWidth(info) + 16, 560);
@@ -8172,7 +8660,13 @@ namespace
             {"<name>_LOD2 / _LOD1 / _LOD0", "an object with that name is that LOD of <name> (Make LOD object copies one)"},
             {"<name>_PHYS", "an object with that name is the physics shape of <name>"},
             {"Upload these LODs", "the uploader gets name_LOD2.dae ... name_PHYS.dae next to the mesh"}, {"Right-click", "every Optimize tool"} };
-        const KL* kl = sWS == WS_UV ? &uv : (sWS == WS_PAINT ? &paint : (sWS == WS_MAT ? &mat : (sWS == WS_SHIP ? &ship : (sWS == WS_SCULPT ? &sculpt : (sWS == WS_OPT ? &opt : &model)))));
+        static const KL rig = { {"1 2 3 4 5", "the steps: markers, fit, bind, test, fix"}, {"N", "the next marker to place"},
+            {"M J B E S", "tools: markers, joints, paint, erase, smooth weights"}, {"Click / Shift+click", "select a marker or bone / add more (they move together)"},
+            {"Ctrl+click", "pick the bone with most weight there"}, {"Shift+click (brushes)", "pick a bone by its shape"},
+            {"[ ]  /  Shift+[ ]", "brush size / strength"}, {"W", "show the selected bone's weights"}, {"T / Esc", "test on your avatar / end the test, the pose, the selection"},
+            {"Gizmo", "arrows: along an axis, squares: in a plane, middle: free, rings: turn; Shift fine, Ctrl snap"}, {"P / A / C", "pose (the mesh bends) / all bones / move the joints below too"},
+            {"Right-click", "the steps, the tools, the test motions"} };
+        const KL* kl = sWS == WS_UV ? &uv : (sWS == WS_PAINT ? &paint : (sWS == WS_MAT ? &mat : (sWS == WS_SHIP ? &ship : (sWS == WS_SCULPT ? &sculpt : (sWS == WS_OPT ? &opt : (sWS == WS_RIG ? &rig : &model))))));
         const LLRect W = worldRect();
         const S32 w = 560, rowH = 18, h = 58 + isz(kl->size()) * rowH + 26;
         const LLRect r(W.getCenterX() - w / 2, W.getCenterY() + h / 2, W.getCenterX() + w / 2, W.getCenterY() - h / 2);
@@ -8886,6 +9380,7 @@ namespace
             if (!o.gen.empty()) s.extra["gen"] = o.gen;
             if (!o.mods.empty()) s.extra["mods"] = o.mods;
             if (o.physHulls > 0) s.extra["hulls"] = std::to_string(o.physHulls);
+            if (o.rig) s.extra["rig"] = rigToText(*o.rig);
             so.push_back(s);
         }
         return MM::writeProject(so);
@@ -8898,6 +9393,7 @@ namespace
         if (sM.on) modalEnd(false);
         quvStop(true);
         curveStop();
+        rigDropPending();
         sL.objs.clear();
         for (auto& s : so)
         {
@@ -8924,6 +9420,8 @@ namespace
             if (mo != s.extra.end() && !mo->second.empty()) { o.mods = mo->second; o.base = o.mesh; }
             auto hu = s.extra.find("hulls");
             if (hu != s.extra.end()) o.physHulls = atoi(hu->second.c_str());
+            auto rgx = s.extra.find("rig");
+            if (rgx != s.extra.end()) o.rig = rigFromText(rgx->second, o);
             sL.objs.push_back(o);
             touch(sL.objs.back());
         }
@@ -9099,7 +9597,7 @@ namespace
         sL.uvImg = d["uvImg"].asString();
         if (d.has("uvBgA")) sL.uvBgA = llclamp((F32)d["uvBgA"].asReal(), 0.2f, 1.f);
         // a workspace comes back, except Paint and Ship (they start work: back in Model)
-        if (d.has("ws")) { const S32 w = llclamp((S32)d["ws"].asInteger(), 0, WS_COUNT - 1); sWS = (w == WS_PAINT || w == WS_SHIP) ? WS_MODEL : w; }
+        if (d.has("ws")) { const S32 w = llclamp((S32)d["ws"].asInteger(), 0, WS_COUNT - 1); sWS = (w == WS_PAINT || w == WS_SHIP || (w == WS_RIG && !rigOn())) ? WS_MODEL : w; }
         if (d.has("sculpt"))
         {
             const LLSD& s = d["sculpt"];
@@ -9287,6 +9785,11 @@ namespace
 
     void uploadScene(bool selectedOnly)
     {
+        if (rigOn())
+        {
+            Obj* ro = activeObj();
+            if (ro && ro->rig && ro->rig->stage >= 2 && ro->sel) { rigExport(*ro, true); return; }
+        }
         std::vector<const Obj*> src;
         const auto objs = daeObjects(selectedOnly, &src);
         if (objs.empty()) { sL.hint = "Nothing to upload."; return; }
@@ -13221,71 +13724,63 @@ namespace
         return LLSD().with("ok", true).with("applied", applied).with("missing", missing).with("locked", locked).with("prims", isz(pairs.size())).with("hint", sL.hint);
     }
 
-    void importObj(bool yUp)
+    // an .obj file (its own reader: groups become objects, Y-up files turned)
+    void importObjFile(const std::string& path, bool yUp)
     {
-        if (sL.picking) return;
-        sL.picking = true;
-        LLFilePickerReplyThread::startPicker(
-            [yUp](const std::vector<std::string>& files, LLFilePicker::ELoadFilter, LLFilePicker::ESaveFilter)
+        std::string txt, err;
+        if (!readFile(path, txt)) { push(LLSD().with("type", "mlab_imported").with("ok", false).with("error", "read")); return; }
+        std::vector<MM::ObjPart> parts;
+        if (!MM::readObj(txt, parts, err)) { push(LLSD().with("type", "mlab_imported").with("ok", false).with("error", err)); return; }
+        size_t inTris = 0, sceneTris = 0;
+        for (const auto& part : parts) inTris += part.mesh.numTris();
+        for (const Obj& x : sL.objs) sceneTris += x.mesh.numTris();
+        if (inTris > IMPORT_MAX_TRIS)
+        {
+            LL_WARNS("MeshLab") << "import refused: " << inTris << " triangles" << LL_ENDL;
+            push(LLSD().with("type", "mlab_imported").with("ok", false).with("error", "too_heavy").with("tris", (S32)inTris).with("max", (S32)IMPORT_MAX_TRIS));
+            return;
+        }
+        const bool heavy = inTris + sceneTris > HEAVY_TRIS;                V3 lo(1e30f, 1e30f, 1e30f), hi(-1e30f, -1e30f, -1e30f);
+        for (auto& part : parts)
+            for (V3& p : part.mesh.p)
             {
-                sL.picking = false;
-                if (files.empty()) return;
-                std::string txt, err;
-                if (!readFile(files[0], txt)) { push(LLSD().with("type", "mlab_imported").with("ok", false).with("error", "read")); return; }
-                std::vector<MM::ObjPart> parts;
-                if (!MM::readObj(txt, parts, err)) { push(LLSD().with("type", "mlab_imported").with("ok", false).with("error", err)); return; }
-                size_t inTris = 0, sceneTris = 0;
-                for (const auto& part : parts) inTris += part.mesh.numTris();
-                for (const Obj& x : sL.objs) sceneTris += x.mesh.numTris();
-                if (inTris > IMPORT_MAX_TRIS)
-                {
-                    LL_WARNS("MeshLab") << "import refused: " << inTris << " triangles" << LL_ENDL;
-                    push(LLSD().with("type", "mlab_imported").with("ok", false).with("error", "too_heavy").with("tris", (S32)inTris).with("max", (S32)IMPORT_MAX_TRIS));
-                    return;
-                }
-                const bool heavy = inTris + sceneTris > HEAVY_TRIS;                V3 lo(1e30f, 1e30f, 1e30f), hi(-1e30f, -1e30f, -1e30f);
-                for (auto& part : parts)
-                    for (V3& p : part.mesh.p)
-                    {
-                        if (yUp) p = V3(p.x, -p.z, p.y);   // Blender's OBJ default is Y up
-                        for (int k = 0; k < 3; ++k) { lo[k] = llmin(lo[k], p[k]); hi[k] = llmax(hi[k], p[k]); }
-                    }
-                F32 scale = 1.f;
-                const F32 big = llmax(hi.x - lo.x, llmax(hi.y - lo.y, hi.z - lo.z));
-                if (big > 200.f) scale = 0.01f;   // centimeters
-                V3 base = (lo + hi) * 0.5f;
-                base.z = lo.z;
-                pushUndo();
-                if (sL.edit) sL.edit = false;
-                for (auto& x : sL.objs) x.sel = false;
-                for (auto& part : parts)
-                {
-                    V3 plo, phi;
-                    if (!part.mesh.bounds(plo, phi)) continue;
-                    const V3 pc = (plo + phi) * 0.5f;
-                    for (V3& p : part.mesh.p) p = (p - pc) * scale;
-                    Obj o;
-                    o.id = ++sL.idCounter;
-                    o.name = uniqueName(part.name.empty() ? std::string("Imported") : part.name);
-                    o.smooth = true;   // imported meshes are usually smooth-shaded (auto smooth, Blender style)
-                    o.angle = 40.f;
-                    o.mesh = part.mesh;
-                    const V3 off = (pc - base) * scale;
-                    o.pos = sL.cursor + LLVector3d(off.x, off.y, off.z);
-                    o.sel = true;
-                    sL.objs.push_back(o);
-                    touch(sL.objs.back());
-                    sL.active = isz(sL.objs.size()) - 1;
-                }
-                if (heavy)
-                {
-                    // written now: if it proves too much, it is not lost, and the next start keeps it in the projects instead of reopening it
-                    sL.hint = llformat("Heavy model: %d triangles. Mesh Lab is slow with it: Optimize > Simplify first (a Second Life mesh is usually under 50,000).", (S32)inTris);
-                    autosaveNow();
-                }
-                push(LLSD().with("type", "mlab_imported").with("ok", true).with("count", (S32)parts.size()).with("scaled", scale != 1.f).with("heavy", heavy).with("tris", (S32)inTris));            },
-            LLFilePicker::FFLOAD_ALL, false,
-            [](const std::vector<std::string>&, LLFilePicker::ELoadFilter, LLFilePicker::ESaveFilter) { sL.picking = false; });
+                if (yUp) p = V3(p.x, -p.z, p.y);   // Blender's OBJ default is Y up
+                for (int k = 0; k < 3; ++k) { lo[k] = llmin(lo[k], p[k]); hi[k] = llmax(hi[k], p[k]); }
+            }
+        F32 scale = 1.f;
+        const F32 big = llmax(hi.x - lo.x, llmax(hi.y - lo.y, hi.z - lo.z));
+        if (big > 200.f) scale = 0.01f;   // centimeters
+        V3 base = (lo + hi) * 0.5f;
+        base.z = lo.z;
+        pushUndo();
+        if (sL.edit) sL.edit = false;
+        for (auto& x : sL.objs) x.sel = false;
+        for (auto& part : parts)
+        {
+            V3 plo, phi;
+            if (!part.mesh.bounds(plo, phi)) continue;
+            const V3 pc = (plo + phi) * 0.5f;
+            for (V3& p : part.mesh.p) p = (p - pc) * scale;
+            Obj o;
+            o.id = ++sL.idCounter;
+            o.name = uniqueName(part.name.empty() ? std::string("Imported") : part.name);
+            o.smooth = true;   // imported meshes are usually smooth-shaded (auto smooth, Blender style)
+            o.angle = 40.f;
+            o.mesh = part.mesh;
+            const V3 off = (pc - base) * scale;
+            o.pos = sL.cursor + LLVector3d(off.x, off.y, off.z);
+            o.sel = true;
+            sL.objs.push_back(o);
+            touch(sL.objs.back());
+            sL.active = isz(sL.objs.size()) - 1;
+        }
+        if (heavy)
+        {
+            // written now: if it proves too much, it is not lost, and the next start keeps it in the projects instead of reopening it
+            sL.hint = llformat("Heavy model: %d triangles. Mesh Lab is slow with it: Optimize > Simplify first (a Second Life mesh is usually under 50,000).", (S32)inTris);
+            autosaveNow();
+        }
+        push(LLSD().with("type", "mlab_imported").with("ok", true).with("count", (S32)parts.size()).with("scaled", scale != 1.f).with("heavy", heavy).with("tris", (S32)inTris));
     }
 
     // ------------------------------------------------------------------ camera views
@@ -13404,6 +13899,12 @@ namespace
         st["li"] = llmax(download, server);
         st["lod"] = LLSD::emptyArray();
         for (int l = 0; l < 4; ++l) st["lod"].append(lod[l]);
+        if (rigOn())
+            for (const Obj& ro : sL.objs)
+            {
+                if (ro.hidden || !ro.rig || ro.rig->stage < 2) continue;
+                for (const auto& is : rigIssues(ro)) if (is.level >= 1) warnings.append(ro.name + " (rig): " + is.text);
+            }
         st["warnings"] = warnings;
         if (Obj* ua = activeObj())
         {
@@ -15382,6 +15883,8 @@ namespace
     {
         LLSD s;
         s["ok"] = true;
+        s["features"] = LLSD().with("rig", rigOn()).with("import", true);
+        if (rigOn()) s["rig"] = rigLLSD();
         s["open"] = sL.open;
         s["project"] = sL.project;
         s["dirty"] = sL.dirty;
@@ -15522,6 +16025,7 @@ namespace
     void setWorkspace(S32 ws)
     {
         ws = llclamp(ws, 0, WS_COUNT - 1);
+        if (ws == WS_RIG && !rigOn()) ws = WS_MODEL;
         if (ws == sWS) return;
         const S32 was = sWS;
         if (sM.on) modalEnd(false);
@@ -15533,7 +16037,8 @@ namespace
         if (was == WS_UV && sL.uvTool) setUVTool(false);
         if (was == WS_PAINT && sPt.on) paintStop();
         if (was == WS_SCULPT) sculptStop();
-        if ((ws == WS_SCULPT || ws == WS_OPT || ws == WS_SHIP) && sL.edit) setEdit(false);   // the brushes / remesh / LODs / upload work on the whole object (modifiers on)
+        if (was == WS_RIG) rigLeave();
+        if ((ws == WS_SCULPT || ws == WS_OPT || ws == WS_SHIP || ws == WS_RIG) && sL.edit) setEdit(false);   // the brushes / remesh / LODs / upload work on the whole object (modifiers on)
         if (ws == WS_UV && !sL.objs.empty() && !sL.uvTool) setUVTool(true);   // seams by clicking, the checker, the UV editor
         if (ws == WS_PAINT && sPt.doc && !sPt.on && paintReady()) { sPt.on = true; paintPush(); }   // back to the painting left a moment ago
         if (ws == WS_MAT && !sL.matView) sL.matView = true;
@@ -15742,6 +16247,7 @@ namespace
 
     void closeLab()
     {
+        rigLeave();
         if (!sL.open) return;
         if (sM.on) modalEnd(false);
         quvStop(true);
@@ -17192,6 +17698,3540 @@ namespace
     }
 
 
+    // ---- Sculpt and Paint for Claude: strokes given as points (scene axes) instead of the mouse
+    // the closest point to p on the triangle abc
+    V3 aiClosestTri(const V3& p, const V3& a, const V3& b, const V3& c)
+    {
+        const V3 ab = b - a, ac = c - a, ap = p - a;
+        const F32 d1 = MM::dot(ab, ap), d2 = MM::dot(ac, ap);
+        if (d1 <= 0.f && d2 <= 0.f) return a;
+        const V3 bp = p - b;
+        const F32 d3 = MM::dot(ab, bp), d4 = MM::dot(ac, bp);
+        if (d3 >= 0.f && d4 <= d3) return b;
+        const F32 vc = d1 * d4 - d3 * d2;
+        if (vc <= 0.f && d1 >= 0.f && d3 <= 0.f) return a + ab * (d1 / (d1 - d3));
+        const V3 cp = p - c;
+        const F32 d5 = MM::dot(ab, cp), d6 = MM::dot(ac, cp);
+        if (d6 >= 0.f && d5 <= d6) return c;
+        const F32 vb = d5 * d2 - d1 * d6;
+        if (vb <= 0.f && d2 >= 0.f && d6 <= 0.f) return a + ac * (d2 / (d2 - d6));
+        const F32 va = d3 * d6 - d5 * d4;
+        if (va <= 0.f && (d4 - d3) >= 0.f && (d5 - d6) >= 0.f) return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+        const F32 den = 1.f / llmax(va + vb + vc, 1e-20f);
+        return a + ab * (vb * den) + ac * (vc * den);
+    }
+
+    // the object's visible triangles, for snapping stroke points onto its surface
+    struct AiSurf
+    {
+        std::vector<std::array<int, 3>> tri;
+        std::vector<int> face;
+        void build(const Mesh& m)
+        {
+            std::vector<std::array<int, 3>> t;
+            for (size_t fi = 0; fi < m.f.size(); ++fi)
+            {
+                if (m.f[fi].hide) continue;
+                t.clear();
+                MM::triangulate(m, m.f[fi], t);
+                for (const auto& x : t) { tri.push_back(x); face.push_back((int)fi); }
+            }
+        }
+        // the surface point nearest to p (local space) and its face's normal
+        bool snap(const Mesh& m, const V3& p, V3& at, V3& n) const
+        {
+            F32 best = 1e30f;
+            int bf = -1;
+            for (size_t t = 0; t < tri.size(); ++t)
+            {
+                const V3 q = aiClosestTri(p, m.p[static_cast<size_t>(tri[t][0])], m.p[static_cast<size_t>(tri[t][1])], m.p[static_cast<size_t>(tri[t][2])]);
+                const F32 d = MM::len2(q - p);
+                if (d < best) { best = d; at = q; bf = face[t]; }
+            }
+            if (bf < 0) return false;
+            n = MM::norm(m.faceNormal(bf));
+            return true;
+        }
+    };
+
+    // a name in a list, ignoring case, spaces and underscores ("snake_hook" = "Snake hook")
+    std::string aiKey(const std::string& s)
+    {
+        std::string k;
+        for (char ch : s) if (ch != ' ' && ch != '_' && ch != '-') k += (char)tolower((unsigned char)ch);
+        return k;
+    }
+    S32 aiBrush(const LLSD& v)
+    {
+        namespace SC = MM::Sculpt;
+        if (v.isInteger()) { const S32 t = (S32)v.asInteger(); return t >= 0 && t < SC::B_COUNT ? t : -1; }
+        const std::string k = aiKey(v.asString().empty() ? std::string("draw") : v.asString());
+        for (int i = 0; i < SC::B_COUNT; ++i) if (aiKey(SC::brushName(i)) == k) return i;
+        if (k == "snake") return SC::B_SNAKE;
+        if (k == "strips" || k == "claystrip") return SC::B_CLAY_STRIPS;
+        return -1;
+    }
+    S32 aiFalloff(const LLSD& v)
+    {
+        namespace SC = MM::Sculpt;
+        if (v.isInteger()) return llclamp((S32)v.asInteger(), 0, SC::F_COUNT - 1);
+        const std::string k = aiKey(v.asString());
+        for (int i = 0; i < SC::F_COUNT; ++i) if (aiKey(SC::falloffName(i)) == k) return i;
+        return -1;
+    }
+    // symmetry: "x", "xy", "xyz", "none" or the bits (1 X, 2 Y, 4 Z)
+    S32 aiSym(const LLSD& v)
+    {
+        if (v.isInteger()) return llclamp((S32)v.asInteger(), 0, 7);
+        if (v.isBoolean()) return v.asBoolean() ? 1 : 0;
+        S32 b = 0;
+        for (char ch : v.asString())
+        {
+            const char c = (char)tolower((unsigned char)ch);
+            if (c == 'x') b |= 1;
+            else if (c == 'y') b |= 2;
+            else if (c == 'z') b |= 4;
+        }
+        return b;
+    }
+
+    LLSD aiSculpt(const LLSD& a, LLSD& notes)
+    {
+        namespace SC = MM::Sculpt;
+        const S32 i = aiFind(a["object"]);
+        if (i < 0) return fail(a["object"].asString().empty() ? std::string("object: which object") : "no object named " + a["object"].asString());
+        if (sL.objs[static_cast<size_t>(i)].hidden) return fail(sL.objs[static_cast<size_t>(i)].name + " is hidden");
+        selectObjectsNone();
+        sL.objs[static_cast<size_t>(i)].sel = true;
+        sL.active = i;
+        if (sPt.on && sPt.objId == sL.objs[static_cast<size_t>(i)].id) notes.append("painting was paused for sculpting (meshlab_paint start carries on with the same layers)");
+        setWorkspace(WS_SCULPT);
+        const std::string name = sL.objs[static_cast<size_t>(i)].name;
+        const bool stacked = hasStack(sL.objs[static_cast<size_t>(i)]);
+        auto result = [&](LLSD extra)
+        {
+            const S32 k = aiFind(name);
+            LLSD r = LLSD().with("ok", true);
+            if (k >= 0)
+            {
+                r["object"] = aiObj(k);
+                r["points"] = (S32)sL.objs[static_cast<size_t>(k)].mesh.p.size();
+            }
+            r["mask"] = sSc.maskAny;
+            for (LLSD::map_const_iterator it = extra.beginMap(); it != extra.endMap(); ++it) r[it->first] = it->second;
+            if (notes.size()) r["notes"] = notes;
+            return r;
+        };
+        std::string op = a["op"].asString();
+        if (op.empty()) op = "stroke";
+        // the whole-object operations of the Sculpt workspace
+        static const std::map<std::string, std::string> whole = {
+            { "voxel_remesh", "remesh" }, { "decimate", "decimate" }, { "subdivide", "subdivide" },
+            { "smooth", "smooth" }, { "inflate", "inflate" }, { "deflate", "deflate" }, { "sharpen", "sharpen" }, { "noise", "noise" },
+            { "mask_clear", "maskClear" }, { "mask_invert", "maskInvert" }, { "mask_smooth", "maskSmooth" }, { "mask_grow", "maskGrow" }, { "mask_shrink", "maskShrink" } };
+        auto w = whole.find(op);
+        if (w != whole.end())
+        {
+            if (stacked && op.compare(0, 5, "mask_") != 0) notes.append(name + " had part params / modifiers: sculpting applied them (it is a plain mesh now)");
+            LLSD q = LLSD::emptyMap();
+            if (a.has("amount")) q["amount"] = a["amount"];
+            if (a.has("voxel")) q["voxel"] = a["voxel"];
+            if (a.has("keep")) q["keep"] = a["keep"];
+            const LLSD r = sculptOp(w->second, q);
+            if (r.has("ok") && !r["ok"].asBoolean())
+            {
+                const std::string e = r["error"].asString();
+                if (e == "open") return fail("voxel_remesh needs a closed shape: fill the holes first (meshlab_mesh fill), or join closed parts");
+                if (e == "too_fine") return fail("voxel too small for this object: raise voxel");
+                if (e == "too_big") return fail("too many faces to subdivide: decimate or voxel_remesh with a bigger voxel first");
+                return fail(e.empty() ? std::string("that did nothing") : e);
+            }
+            LLSD extra = LLSD::emptyMap();
+            if (r.has("tris")) extra["tris"] = r["tris"];
+            return result(extra);
+        }
+        if (op != "stroke") return fail("op: stroke voxel_remesh decimate subdivide smooth inflate deflate sharpen noise mask_clear mask_invert mask_smooth mask_grow mask_shrink");
+
+        // strokes: one list, or one stroke given at the top level
+        LLSD strokes = a["strokes"];
+        if (!strokes.isArray() || strokes.size() == 0) { strokes = LLSD::emptyArray(); strokes.append(a); }
+        Obj* o = &sL.objs[static_cast<size_t>(i)];
+        V3 lo, hi;
+        const F32 diag = o->mesh.bounds(lo, hi) ? MM::len(hi - lo) : 1.f;
+        bool moves = false;
+        for (const LLSD& s : llsd::inArray(strokes))
+        {
+            const S32 t = aiBrush(s["brush"]);
+            if (t < 0) return fail("unknown brush " + s["brush"].asString() + " (meshlab_reference topic sculpt)");
+            if (!s["points"].isArray() || s["points"].size() == 0) return fail("each stroke needs points: [[x, y, z], ...] in scene axes");
+            if (t != SC::B_MASK) moves = true;
+        }
+        if (sSc.down) sculptStrokeEnd();
+        if (moves)
+        {
+            pushUndo();
+            if (stacked) { stackDrop(*o, "sculpted"); notes.append(name + " had part params / modifiers: sculpting applied them (it is a plain mesh now)"); }
+            o->smooth = true;
+        }
+        SC::Session* ses = sculptBind(o);
+        if (!ses) return fail("could not sculpt that object");
+        AiSurf surf;
+        surf.build(o->mesh);
+        if (surf.tri.empty()) return fail(name + " has no visible faces");
+        S32 dabs = 0;
+        const S32 budget = 4000;   // dabs per call: keeps the viewer responsive
+        for (const LLSD& s : llsd::inArray(strokes))
+        {
+            SC::Settings st = sSc.set;
+            st.type = aiBrush(s["brush"]);
+            st.radius = llclamp(s.has("radius") ? (F32)s["radius"].asReal() : diag * 0.08f, 1e-4f, llmax(diag, 1e-3f));
+            st.strength = llclamp(s.has("strength") ? (F32)s["strength"].asReal() : 0.5f, 0.f, 1.f);
+            if (s.has("falloff")) { const S32 f = aiFalloff(s["falloff"]); if (f < 0) return fail("falloff: smooth sphere root sharp linear constant"); st.falloff = f; }
+            else st.falloff = SC::F_SMOOTH;
+            st.autoSmooth = llclamp(s.has("auto_smooth") ? (F32)s["auto_smooth"].asReal() : 0.f, 0.f, 1.f);
+            st.frontOnly = s["front_only"].asBoolean();
+            st.sym = s.has("sym") ? aiSym(s["sym"]) : 0;
+            st.invert = s["invert"].asBoolean();
+            st.planeOffset = llclamp(s.has("plane_offset") ? (F32)s["plane_offset"].asReal() : 0.f, -1.f, 1.f);
+            const S32 rep = llclamp(s.has("repeat") ? (S32)s["repeat"].asInteger() : 1, 1, 10);
+            std::vector<V3> pts;
+            for (const LLSD& p : llsd::inArray(s["points"])) pts.push_back(aiPointLocal(*o, p));
+            for (S32 r = 0; r < rep && dabs < budget; ++r)
+            {
+                V3 c0, n0;
+                if (!surf.snap(o->mesh, pts[0], c0, n0)) break;
+                SC::Dab d;
+                d.c = c0;
+                d.n = n0;
+                d.view = n0 * -1.f;
+                ses->strokeBegin(st, d);
+                if (SC::brushFromPress(st.type))
+                {
+                    // Grab / Thumb: what was under the brush moved by `move`; Rotate: turned by `angle`
+                    const V3 mv = s.has("move") ? aiDirLocal(*o, s["move"]) : V3(0.f, 0.f, 0.f);
+                    const F32 ang = (F32)s["angle"].asReal() * DEG_TO_RAD;
+                    if (st.type == SC::B_ROTATE ? fabsf(ang) < 1e-6f : MM::len(mv) < 1e-7f)
+                    {
+                        ses->strokeEnd();
+                        return fail(st.type == SC::B_ROTATE ? std::string("rotate needs angle (degrees)") : std::string("grab / thumb need move: [dx, dy, dz] in metres"));
+                    }
+                    const S32 steps = 12;
+                    for (S32 k = 1; k <= steps; ++k)
+                    {
+                        const F32 f = (F32)k / (F32)steps;
+                        d.move = mv * f;
+                        d.angle = ang * f;
+                        ses->dab(st, d);
+                        ++dabs;
+                    }
+                }
+                else if (st.type == SC::B_SNAKE)
+                {
+                    // Snake hook: from the first point (on the surface) along the others (anywhere)
+                    V3 last = c0;
+                    for (size_t k = 1; k < pts.size() && dabs < budget; ++k)
+                    {
+                        const V3 seg = pts[k] - last;
+                        const F32 l = MM::len(seg);
+                        if (l < 1e-6f) continue;
+                        const S32 steps = llclamp((S32)ceilf(l / (st.radius * 0.2f)), 1, 200);
+                        for (S32 j = 1; j <= steps; ++j)
+                        {
+                            const V3 c = MM::lerp(last, pts[k], (F32)j / (F32)steps);
+                            d.c = c;
+                            d.move = seg / (F32)steps;
+                            d.dir = seg / l;
+                            ses->dab(st, d);
+                            ++dabs;
+                        }
+                        last = pts[k];
+                    }
+                }
+                else
+                {
+                    // the surface brushes (Nudge too): dabs every 15 % of the radius, each snapped onto the surface
+                    if (st.type != SC::B_NUDGE) { ses->dab(st, d); ++dabs; }
+                    V3 last = c0;
+                    const F32 spacing = llmax(st.radius * 0.15f, 1e-5f);
+                    for (size_t k = 1; k < pts.size() && dabs < budget; ++k)
+                    {
+                        const V3 seg = pts[k] - last;
+                        const F32 l = MM::len(seg);
+                        if (l < 1e-6f) continue;
+                        const S32 steps = llclamp((S32)ceilf(l / spacing), 1, 400);
+                        V3 prev = last;
+                        for (S32 j = 1; j <= steps && dabs < budget; ++j)
+                        {
+                            V3 c, n;
+                            if (!surf.snap(o->mesh, MM::lerp(last, pts[k], (F32)j / (F32)steps), c, n)) continue;
+                            const V3 mv = c - prev;
+                            if (MM::len(mv) > 1e-7f) d.dir = MM::norm(mv);
+                            d.c = c;
+                            d.n = n;
+                            d.view = n * -1.f;
+                            d.move = mv;
+                            ses->dab(st, d);
+                            ++dabs;
+                            prev = c;
+                        }
+                        last = pts[k];
+                    }
+                }
+                ses->strokeEnd();
+            }
+        }
+        o = sculptObjById(sSc.objId);
+        if (o && moves) { touch(*o); sSc.objVer = o->ver; }
+        ses->clearTouched();
+        sSc.maskAny = ses->anyMask();
+        sL.hint = moves ? "Claude sculpted " + name + "." : "Claude painted a mask on " + name + ".";
+        changed();
+        if (dabs >= budget) notes.append("stopped after 4000 dabs: send the rest in another call");
+        return result(LLSD().with("dabs", dabs));
+    }
+
+    // a colour for the paint pages: "#rrggbb"
+    bool aiHex(const LLSD& v, std::string& out)
+    {
+        F32 c[3];
+        if (!aiColor(v, c)) return false;
+        out = hex3(c);
+        return true;
+    }
+    // channels: "all", a name, or a list of names
+    S32 aiChannels(const LLSD& v)
+    {
+        if (v.isInteger()) return (S32)v.asInteger() & MM::CH_ALL;
+        static const std::map<std::string, S32> ch = { { "color", MM::CH_COLOR }, { "colour", MM::CH_COLOR }, { "rough", MM::CH_ROUGH }, { "roughness", MM::CH_ROUGH },
+                                                       { "metal", MM::CH_METAL }, { "metallic", MM::CH_METAL }, { "emis", MM::CH_EMIS }, { "emissive", MM::CH_EMIS },
+                                                       { "glow", MM::CH_EMIS }, { "height", MM::CH_HEIGHT }, { "all", MM::CH_ALL } };
+        S32 b = 0;
+        LLSD list = v;
+        if (!v.isArray()) { list = LLSD::emptyArray(); list.append(v); }
+        for (const LLSD& e : llsd::inArray(list)) { auto it = ch.find(aiKey(e.asString())); if (it != ch.end()) b |= it->second; }
+        return b;
+    }
+    // the brush settings of a paint call, in the paint page's terms
+    bool aiPaintBrush(const LLSD& s, LLSD& q, std::string& err)
+    {
+        if (s.has("radius")) q["radius"] = s["radius"];
+        if (s.has("hardness")) q["hardness"] = s["hardness"];
+        if (s.has("flow")) q["flow"] = s["flow"];
+        if (s.has("color")) { std::string h; if (!aiHex(s["color"], h)) { err = "color: \"#rrggbb\" or [r, g, b]"; return false; } q["col"] = h; }
+        if (s.has("roughness")) q["rough"] = s["roughness"];
+        if (s.has("metal")) q["metal"] = s["metal"];
+        if (s.has("emissive")) q["emis"] = s["emissive"];
+        if (s.has("height")) q["height"] = s["height"];
+        if (s.has("channels")) { const S32 c = aiChannels(s["channels"]); if (!c) { err = "channels: color roughness metal emissive height all"; return false; } q["ch"] = c; }
+        if (s.has("backfaces")) q["back"] = s["backfaces"];
+        if (s.has("mirror")) q["mirror"] = s["mirror"];
+        if (s.has("depth")) q["depth"] = s["depth"];
+        if (s.has("tip"))
+        {
+            static const std::set<std::string> tips = { "round", "square", "spray", "scratch", "cloud" };
+            if (!tips.count(s["tip"].asString())) { err = "tip: round square spray scratch cloud"; return false; }
+            q["tip"] = s["tip"];
+        }
+        return true;
+    }
+    LLSD aiPaintState()
+    {
+        LLSD s = paintLLSD();
+        s.erase("decal");
+        s.erase("decalLive");
+        s.erase("lazy");
+        return s.with("ok", true);
+    }
+
+    LLSD aiPaint(const LLSD& a, LLSD& notes)
+    {
+        std::string op = a["op"].asString();
+        if (op.empty()) op = "state";
+        if (op == "state") return aiPaintState();
+        if (op == "start")
+        {
+            const S32 i = aiFind(a["object"]);
+            if (i < 0) return fail(a["object"].asString().empty() ? std::string("object: which object") : "no object named " + a["object"].asString());
+            selectObjectsNone();
+            sL.objs[static_cast<size_t>(i)].sel = true;
+            sL.active = i;
+            setWorkspace(WS_PAINT);
+            LLSD q = LLSD::emptyMap();
+            if (a.has("size")) { const S32 sz = (S32)a["size"].asInteger(); q["size"] = sz >= 2048 ? 2048 : (sz <= 512 ? 512 : 1024); }
+            if (a.has("fresh")) q["fresh"] = a["fresh"];
+            const LLSD r = paintStart(q);
+            if (r.has("ok") && !r["ok"].asBoolean())
+                return fail(r["error"].asString() == "busy" ? std::string("a bake is running: wait for it (meshlab_run bake_status), then start again") : r["error"].asString());
+            LLSD s = aiPaintState();
+            if (!s["ready"].asBoolean()) s["hint"] = "getting ready (its materials are baked into one texture set): call op state until ready is true";
+            if (notes.size()) s["notes"] = notes;
+            return s;
+        }
+        if (!paintReady())
+            return fail(sPt.wantStart && bakeBusy() ? std::string("still getting ready: call op state until ready is true") : std::string("not painting: call op start first"));
+        if (a.has("object") && !a["object"].asString().empty() && aiFind(a["object"]) != paintObjIdx())
+            return fail("painting " + paintObj()->name + " now: finish it (op finish), then start on the other object");
+        if (sWS != WS_PAINT) setWorkspace(WS_PAINT);
+        if (!sPt.on) { sPt.on = true; paintPush(); }
+        std::string err;
+        if (op == "brush")
+        {
+            LLSD q = LLSD::emptyMap();
+            if (!aiPaintBrush(a, q, err)) return fail(err);
+            paintBrushCmd(q);
+            return aiPaintState();
+        }
+        if (op == "undo" || op == "redo") { if (!paintUndo(op == "redo")) return fail("nothing to " + op); return aiPaintState(); }
+        if (op == "finish")
+        {
+            paintStop();
+            sL.hint = "Claude finished painting: the maps are saved and on the object.";
+            changed();
+            return LLSD().with("ok", true).with("hint", "saved: the painted maps are on the object's material (slot 0); meshlab_look to check");
+        }
+        if (op == "layer")
+        {
+            const std::string lop = a["layer_op"].asString();
+            MM::PaintDoc& d = *sPt.doc;
+            LLSD q = LLSD().with("op", lop);
+            if (a.has("layer"))
+            {
+                S32 li = -1;
+                if (a["layer"].isInteger()) li = (S32)a["layer"].asInteger();
+                else for (S32 k = 0; k < isz(d.layers.size()); ++k) if (LLStringUtil::compareInsensitive(d.layers[static_cast<size_t>(k)].name, a["layer"].asString()) == 0) li = k;
+                if (li < 0 || li >= isz(d.layers.size())) return fail("no layer " + a["layer"].asString() + " (op state lists them)");
+                q["i"] = li;
+            }
+            if (lop == "add")
+            {
+                const std::string k = a["kind"].asString().empty() ? std::string("paint") : a["kind"].asString();
+                if (k != "paint" && k != "fill" && k != "material") return fail("kind: paint fill material");
+                q["kind"] = k;
+                if (a.has("name")) q["name"] = a["name"];
+                if (k == "material") { if (!a.has("material")) return fail("material: an id from meshlab_run material_library"); q["lib"] = a["material"]; }
+            }
+            else if (lop == "smart")
+            {
+                const std::vector<std::string> presets = MM::PaintDoc::smartMaterials();
+                if (std::find(presets.begin(), presets.end(), a["preset"].asString()) == presets.end())
+                    return fail("preset: edge_wear rust dust grime moss chipped wet burnt");
+                q["preset"] = a["preset"];
+            }
+            else if (lop == "move") q["dir"] = a["dir"].asInteger() < 0 ? -1 : 1;
+            else if (lop == "material") { if (!a.has("material")) return fail("material: an id from meshlab_run material_library"); q["lib"] = a["material"]; }
+            else if (lop == "set")
+            {
+                const LLSD& v = a["values"];
+                LLSD x = LLSD::emptyMap();
+                for (const char* k : { "name", "opacity", "visible", "height", "metal" }) if (v.has(k)) x[k] = v[k];
+                if (v.has("roughness")) x["rough"] = v["roughness"];
+                if (v.has("emissive")) x["emis"] = v["emissive"];
+                if (v.has("color")) { std::string h; if (!aiHex(v["color"], h)) return fail("color: \"#rrggbb\" or [r, g, b]"); x["col"] = h; }
+                if (v.has("channels")) x["ch"] = aiChannels(v["channels"]);
+                if (v.has("material_scale")) x["mscale"] = v["material_scale"];
+                if (v.has("projection")) x["proj"] = v["projection"].asString() == "uv" ? 1 : 0;
+                if (v.has("blend"))
+                {
+                    static const std::map<std::string, S32> bl = { { "normal", MM::BLEND_NORMAL }, { "multiply", MM::BLEND_MULTIPLY }, { "screen", MM::BLEND_SCREEN },
+                                                                   { "overlay", MM::BLEND_OVERLAY }, { "add", MM::BLEND_ADD }, { "darken", MM::BLEND_DARKEN }, { "lighten", MM::BLEND_LIGHTEN } };
+                    auto it = bl.find(aiKey(v["blend"].asString()));
+                    if (it == bl.end()) return fail("blend: normal multiply screen overlay add darken lighten");
+                    x["blend"] = it->second;
+                }
+                if (v["mask"].isMap())
+                {
+                    const LLSD& m = v["mask"];
+                    LLSD mm = LLSD::emptyMap();
+                    if (m.has("kind"))
+                    {
+                        static const std::map<std::string, S32> mk = { { "none", MM::MASK_NONE }, { "edges", MM::MASK_EDGES }, { "dirt", MM::MASK_DIRT }, { "ao", MM::MASK_AO },
+                                                                       { "top", MM::MASK_TOP }, { "bottom", MM::MASK_BOTTOM }, { "gradient", MM::MASK_GRADIENT }, { "noise", MM::MASK_NOISE } };
+                        auto it = mk.find(aiKey(m["kind"].asString()));
+                        if (it == mk.end()) return fail("mask kind: none edges dirt ao top bottom gradient noise");
+                        mm["kind"] = it->second;
+                    }
+                    for (const char* k : { "spread", "sharp", "noise", "scale", "invert", "seed" }) if (m.has(k)) mm[k] = m[k];
+                    x["mask"] = mm;
+                }
+                q["values"] = x;
+            }
+            else if (lop != "remove" && lop != "select" && lop != "clear")
+                return fail("layer_op: add smart remove move select clear material set");
+            if ((lop == "remove" || lop == "move" || lop == "select" || lop == "clear" || lop == "material" || lop == "set") && !q.has("i")) q["i"] = d.active;
+            const LLSD r = paintLayerCmd(q);
+            if (r.has("ok") && !r["ok"].asBoolean())
+                return fail(r["error"].asString() == "no_material" ? std::string("no material with that id (meshlab_run material_library)") : r["error"].asString());
+            return aiPaintState();
+        }
+        if (op != "stroke" && op != "fill") return fail("op: start state brush stroke fill layer undo redo finish");
+
+        // strokes / fills: brush settings first (they stay for the next calls), then the points
+        LLSD q = LLSD::emptyMap();
+        if (!aiPaintBrush(a, q, err)) return fail(err);
+        if (op == "fill" && a.has("mode"))
+        {
+            static const std::map<std::string, S32> fm = { { "island", MM::FILL_ISLAND }, { "face", MM::FILL_FACE }, { "slot", MM::FILL_SLOT }, { "all", MM::FILL_ALL } };
+            auto it = fm.find(aiKey(a["mode"].asString()));
+            if (it == fm.end()) return fail("mode: island face slot all");
+            q["fill"] = it->second;
+        }
+        q["tool"] = op == "fill" ? PT_FILL : (a["erase"].asBoolean() ? PT_ERASER : PT_BRUSH);
+        paintBrushCmd(q);
+        Obj* o = paintObj();
+        AiSurf surf;
+        surf.build(o->mesh);
+        if (surf.tri.empty()) return fail(o->name + " has no visible faces");
+        LLSD strokes = a["strokes"];
+        if (!strokes.isArray() || strokes.size() == 0) { strokes = LLSD::emptyArray(); strokes.append(LLSD().with("points", a["points"])); }
+        S32 dabs = 0;
+        for (const LLSD& s : llsd::inArray(strokes))
+        {
+            if (!s["points"].isArray() || s["points"].size() == 0) return fail("points: [[x, y, z], ...] in scene axes, on or near the surface");
+            std::vector<V3> pts;
+            for (const LLSD& p : llsd::inArray(s["points"])) pts.push_back(aiPointLocal(*o, p));
+            if (op == "fill")
+            {
+                const MM::Brush b = paintBrush();
+                for (const V3& p0 : pts)
+                {
+                    V3 p, n;
+                    if (!surf.snap(o->mesh, p0, p, n)) continue;
+                    sPt.doc->strokeBegin();
+                    sPt.dirty.add(sPt.doc->fill(b, p, sPt.fillMode));
+                    if (sPt.mirror && sPt.fillMode != MM::FILL_ALL) sPt.dirty.add(sPt.doc->fill(b, V3(-p.x, p.y, p.z), sPt.fillMode));
+                    sPt.last = p;
+                    paintStrokeEnd();
+                    ++dabs;
+                }
+                continue;
+            }
+            // a stroke: snapped points every quarter of the radius, one undo step
+            V3 p, n;
+            if (!surf.snap(o->mesh, pts[0], p, n)) continue;
+            sPt.doc->strokeBegin();
+            sPt.down = true;
+            paintDab(p, n);
+            ++dabs;
+            V3 last = pts[0];
+            const F32 step = llmax(sPt.brush.radius * 0.25f, 1e-4f);
+            for (size_t k = 1; k < pts.size() && dabs < 8000; ++k)
+            {
+                const F32 l = MM::len(pts[k] - last);
+                const S32 steps = llclamp((S32)ceilf(l / step), 1, 400);
+                for (S32 j = 1; j <= steps; ++j)
+                {
+                    if (!surf.snap(o->mesh, MM::lerp(last, pts[k], (F32)j / (F32)steps), p, n)) continue;
+                    paintDab(p, n);
+                    ++dabs;
+                }
+                last = pts[k];
+            }
+            sPt.last = p;
+            paintStrokeEnd();
+        }
+        if (sPt.tool == PT_FILL) sPt.tool = PT_BRUSH;
+        sL.hint = "Claude painted " + o->name + ".";
+        changed();
+        LLSD r = aiPaintState();
+        r["dabs"] = dabs;
+        if (notes.size()) r["notes"] = notes;
+        return r;
+    }
+
+    // ------------------------------------------------------------------ Rig: the Second Life skeleton, weights, test poses
+    // The Rig workspace (mgmeshrig): markers on the mesh, the SL skeleton fitted to them, automatic
+    // weights, a test on your own avatar's skeleton, then the weight brushes. The rig lives on the
+    // object (RigObj, shared with undo snapshots); weights follow mesh edits (rigSync). The page and
+    // the Claude bridge see it only when the viewer reports features.rig (rigOn).
+    bool rigOn()
+    {
+        static LLCachedControl<bool> on(gSavedSettings, "MGMeshLabRig", false);
+        return on;
+    }
+
+    const MR::Skeleton& rigSkel()
+    {
+        static MR::Skeleton sk;
+        static bool tried = false;
+        if (!tried)
+        {
+            tried = true;
+            std::string xml, err;
+            if (readFile(gDirUtilp->getExpandedFilename(LL_PATH_CHARACTER, "avatar_skeleton.xml"), xml) && !MR::parseSkeleton(xml, sk, err))
+                LL_WARNS("MGMeshLab") << "rig: avatar_skeleton.xml: " << err << LL_ENDL;
+            MR::setGuessSkeleton(&sk);
+        }
+        return sk;
+    }
+
+    const std::vector<MGCreatorWeights::CollisionVolume>& rigVolumes()
+    {
+        static std::vector<MGCreatorWeights::CollisionVolume> v;
+        static bool tried = false;
+        if (!tried) { tried = true; MGCreatorWeights::loadCollisionVolumes(gDirUtilp->getExpandedFilename(LL_PATH_CHARACTER, "avatar_skeleton.xml"), v); }
+        return v;
+    }
+
+
+    Obj* rigObj()
+    {
+        Obj* o = activeObj();
+        return (o && !o->hidden && !o->mesh.p.empty() && !o->mesh.f.empty()) ? o : nullptr;
+    }
+    bool rigActive() { return rigOn() && sL.open && sWS == WS_RIG && !sL.edit && !sM.on && rigObj() != nullptr; }
+
+    // the faces' corners as one number: the same topology keeps the weights by index
+    U64 topoSig(const Mesh& m)
+    {
+        U64 h = 1469598103934665603ULL;
+        auto mix = [&](U64 v) { h ^= v; h *= 1099511628211ULL; };
+        mix(m.p.size());
+        mix(m.f.size());
+        for (const auto& f : m.f) { mix(f.v.size()); for (int v : f.v) mix((U64)(U32)v); }
+        return h;
+    }
+    std::vector<V3> rigPoints(const Obj& o, const RigObj& r)
+    {
+        std::vector<V3> P;
+        P.reserve(o.mesh.p.size());
+        for (const V3& p : o.mesh.p) P.push_back(MR::toRig(r.frame, p));
+        return P;
+    }
+    RigObj* rigEdit(Obj& o)
+    {
+        if (!o.rig) return nullptr;
+        auto c = std::make_shared<RigObj>(*o.rig);
+        o.rig = c;
+        return c.get();
+    }
+    // the markers this rig uses
+    std::vector<const MR::MarkerDef*> rigMarkerList(const RigObj& r)
+    {
+        std::vector<const MR::MarkerDef*> v;
+        for (const auto& d : MR::markerDefs()) if (MR::markerUsed(d, r.sets, r.fingers, r.body)) v.push_back(&d);
+        return v;
+    }
+
+    // weights follow the mesh: the same faces keep them by index, other faces take them from the old surface
+    void rigSync()
+    {
+        for (auto& o : sL.objs)
+        {
+            if (!o.rig || o.rig->stage < 2 || o.rig->ver == o.ver) continue;
+            if (sRg.job && sRg.job->objId == o.id) continue;
+            if (sRg.drag == 3 && sRg.stroke && o.rig.get() == sRg.stroke.get()) continue;
+            const U64 sig = topoSig(o.mesh);
+            const std::vector<V3> P = rigPoints(o, *o.rig);
+            if (sig == o.rig->topo && o.mesh.p.size() == o.rig->skin.weights.size())
+            {
+                o.rig->ver = o.ver;
+                o.rig->bindPos = P;
+                continue;
+            }
+            RigObj* r = rigEdit(o);
+            MR::Skin s;
+            MR::transfer(r->bindPos, r->bindTris, r->skin, P, s);
+            r->skin = s;
+            r->topo = sig;
+            r->bindPos = P;
+            r->bindTris = MR::triangles(o.mesh);
+            r->ver = o.ver;
+        }
+    }
+
+    // ---- the test on your own avatar: our joints, your avatar's rotations (animations, poses)
+    bool rigPose(const Obj& o, const RigObj& r, std::vector<LLVector3>& out)
+    {
+        if (!isAgentAvatarValid() || r.stage < 2) return false;
+        const MR::Skeleton& sk = rigSkel();
+        const size_t n = sk.bones.size();
+        std::vector<LLVector3> wp(n);
+        std::vector<LLQuaternion> wr(n);
+        std::vector<char> ok(n, 0);
+        std::vector<V3> J(n);
+        for (size_t i = 0; i < n; ++i)
+        {
+            const MR::Bone& B = sk.bones[i];
+            if (B.volume) continue;
+            auto it = r.joints.find(B.name);
+            if (it == r.joints.end()) continue;
+            LLJoint* j = gAgentAvatarp->getJoint(B.name);
+            if (!j) continue;
+            J[i] = it->second;
+            const S32 p = B.parent;
+            if (p < 0 || !ok[(size_t)p])
+            {
+                wp[i] = j->getWorldPosition();
+                wr[i] = j->getWorldRotation();
+            }
+            else
+            {
+                wp[i] = wp[(size_t)p] + L3(J[i] - J[(size_t)p]) * wr[(size_t)p];
+                wr[i] = j->getRotation() * wr[(size_t)p];
+            }
+            ok[i] = 1;
+        }
+        std::vector<S32> boneOf(r.skin.joints.size(), -1);
+        for (size_t j = 0; j < r.skin.joints.size(); ++j)
+        {
+            S32 b = sk.find(r.skin.joints[j]);
+            if (b >= 0 && sk.bones[(size_t)b].volume) b = sk.bones[(size_t)b].parent;
+            boneOf[j] = b;
+        }
+        out.resize(o.mesh.p.size());
+        const LLVector3 org = originAgent(o);
+        for (size_t v = 0; v < o.mesh.p.size(); ++v)
+        {
+            const V3 pr = MR::toRig(r.frame, o.mesh.p[v]);
+            LLVector3 acc;
+            F32 sum = 0.f;
+            if (v < r.skin.weights.size())
+                for (const auto& jw : r.skin.weights[v])
+                {
+                    const S32 b = jw.first >= 0 && (size_t)jw.first < boneOf.size() ? boneOf[(size_t)jw.first] : -1;
+                    if (b < 0 || !ok[(size_t)b]) continue;
+                    acc += (wp[(size_t)b] + L3(pr - J[(size_t)b]) * wr[(size_t)b]) * (F32)jw.second;
+                    sum += (F32)jw.second;
+                }
+            out[v] = sum > 1e-6f ? acc / sum : org + L3(o.mesh.p[v]) * o.rot;
+        }
+        return true;
+    }
+    const std::vector<LLVector3>* rigPosedFor(const Obj& o)
+    {
+        if ((!sRg.test && !sRg.posing) || sRg.posedObj != o.id || sRg.posed.size() != o.mesh.p.size()) return nullptr;
+        return &sRg.posed;
+    }
+
+    // Pose: the bones' turns down the hierarchy, then each point by its weights (linear blend skinning)
+    void rigPoseCompute(const Obj& o, const RigObj& r)
+    {
+        const MR::Skeleton& sk = rigSkel();
+        const size_t n = sk.bones.size();
+        std::vector<LLVector3> pw(n);
+        std::vector<LLQuaternion> rw(n);
+        std::vector<char> ok(n, 0);
+        sRg.posedJoints.clear();
+        for (size_t i = 0; i < n; ++i)
+        {
+            const MR::Bone& B = sk.bones[i];
+            if (B.volume) continue;
+            auto it = r.joints.find(B.name);
+            if (it == r.joints.end()) continue;
+            auto q = sRg.pose.find(B.name);
+            const LLQuaternion rl = q != sRg.pose.end() ? q->second : LLQuaternion();
+            const S32 p = B.parent;
+            if (p >= 0 && ok[(size_t)p])
+            {
+                const V3 jp = r.joints.at(sk.bones[(size_t)p].name);
+                pw[i] = pw[(size_t)p] + L3(it->second - jp) * rw[(size_t)p];
+                rw[i] = rl * rw[(size_t)p];
+            }
+            else { pw[i] = L3(it->second); rw[i] = rl; }
+            ok[i] = 1;
+            sRg.posedJoints[B.name] = M3(pw[i]);
+            auto en = r.joints.find(B.name + ".end");
+            if (en != r.joints.end()) sRg.posedJoints[B.name + ".end"] = M3(pw[i] + L3(en->second - it->second) * rw[i]);
+        }
+        std::vector<S32> boneOf(r.skin.joints.size(), -1);
+        for (size_t j = 0; j < r.skin.joints.size(); ++j)
+        {
+            S32 b = sk.find(r.skin.joints[j]);
+            if (b >= 0 && sk.bones[(size_t)b].volume) b = sk.bones[(size_t)b].parent;
+            boneOf[j] = b;
+        }
+        sRg.posed.resize(o.mesh.p.size());
+        for (size_t v = 0; v < o.mesh.p.size(); ++v)
+        {
+            const V3 pr = MR::toRig(r.frame, o.mesh.p[v]);
+            LLVector3 acc;
+            F32 sum = 0.f;
+            if (v < r.skin.weights.size())
+                for (const auto& jw : r.skin.weights[v])
+                {
+                    const S32 b = jw.first >= 0 && (size_t)jw.first < boneOf.size() ? boneOf[(size_t)jw.first] : -1;
+                    if (b < 0 || !ok[(size_t)b]) continue;
+                    const V3 jb = r.joints.at(sk.bones[(size_t)b].name);
+                    acc += (pw[(size_t)b] + L3(pr - jb) * rw[(size_t)b]) * (F32)jw.second;
+                    sum += (F32)jw.second;
+                }
+            const V3 q = sum > 1e-6f ? M3(acc / sum) : pr;
+            sRg.posed[v] = toAgent(o, MR::fromRig(r.frame, q));
+        }
+        sRg.posedObj = o.id;
+    }
+    void rigPoseStop() { sRg.posing = false; sRg.pose.clear(); sRg.posedJoints.clear(); sRg.posed.clear(); sRg.posedObj = 0; }
+    // the joints to draw and pick: posed while posing, else the rig's own
+    const MR::Points& rigShownJoints(const Obj& o, const RigObj& r)
+    {
+        if (sRg.posing && sRg.posedObj == o.id && !sRg.posedJoints.empty()) return sRg.posedJoints;
+        return r.joints;
+    }
+    // the bones worth drawing: those the weights use and their parents (bound), the body's own (fitted)
+    bool rigBoneShown(const RigObj& r, const std::string& name)
+    {
+        if (sRg.showAll) return true;
+        static const RigObj* cR = nullptr;
+        static std::set<std::string> cUsed;
+        const MR::Skeleton& sk = rigSkel();
+        const S32 b = sk.find(name);
+        if (b < 0) return false;
+        if (r.stage >= 2)
+        {
+            if (cR != &r)
+            {
+                cR = &r;
+                cUsed.clear();
+                std::vector<char> w(r.skin.joints.size(), 0);
+                for (const auto& vw : r.skin.weights) for (const auto& jw : vw) if (jw.second > 0.01 && jw.first >= 0 && (size_t)jw.first < w.size()) w[(size_t)jw.first] = 1;
+                for (size_t j = 0; j < w.size(); ++j)
+                {
+                    if (!w[j]) continue;
+                    S32 k = sk.find(r.skin.joints[j]);
+                    while (k >= 0) { cUsed.insert(sk.bones[(size_t)k].name); k = sk.bones[(size_t)k].parent; }
+                }
+            }
+            return cUsed.count(name) > 0;
+        }
+        const MR::Bone& B = sk.bones[(size_t)b];
+        return MR::inSets(B, r.sets) && MR::bodyUses(B, r.body) && (MR::weighted(B, true) || B.name == "mPelvis");
+    }
+    struct RigAnim { const char* name; LLUUID id; };
+    const std::vector<RigAnim>& rigAnims()
+    {
+        static const std::vector<RigAnim> a = {
+            { "Stand", ANIM_AGENT_STAND }, { "Walk", ANIM_AGENT_WALK }, { "Run", ANIM_AGENT_RUN }, { "Sit", ANIM_AGENT_SIT }, { "Crouch", ANIM_AGENT_CROUCH },
+            { "Fly", ANIM_AGENT_FLY }, { "Stretch", ANIM_AGENT_STRETCH }, { "Wave", ANIM_AGENT_HELLO }, { "Clap", ANIM_AGENT_CLAP }, { "Bow", ANIM_AGENT_BOW },
+            { "Shrug", ANIM_AGENT_SHRUG }, { "Salute", ANIM_AGENT_SALUTE }, { "Point", ANIM_AGENT_POINT_ME }, { "Muscles", ANIM_AGENT_MUSCLE_BEACH },
+            { "Punch", ANIM_AGENT_ONETWO_PUNCH }, { "Throw", ANIM_AGENT_THROW_R }, { "Jump for joy", ANIM_AGENT_JUMP_FOR_JOY }, { "Backflip", ANIM_AGENT_BACKFLIP },
+            { "Dance 1", ANIM_AGENT_DANCE1 }, { "Dance 2", ANIM_AGENT_DANCE2 }, { "Yoga", ANIM_AGENT_YOGA_FLOAT } };
+        return a;
+    }
+    void rigAnimStop()
+    {
+        if (sRg.anim.notNull()) gAgent.sendAnimationRequest(sRg.anim, ANIM_REQUEST_STOP);
+        sRg.anim.setNull();
+        sRg.animName.clear();
+    }
+    void rigTestStop()
+    {
+        rigAnimStop();
+        sRg.test = false;
+        sRg.posed.clear();
+        sRg.posedObj = 0;
+    }
+
+    // ---- the weight view: the selected bone's weight per point (0..1)
+    const std::vector<float>* rigWeightsFor(const Obj& o)
+    {
+        if (!rigOn() || sWS != WS_RIG || !sRg.showWeights || !o.rig || o.rig->stage < 2) return nullptr;
+        const Obj* a = activeObj();
+        if (!a || a->id != o.id || sRg.bone.empty()) return nullptr;
+        const RigObj* r = o.rig.get();
+        if (sRg.wvRig != r || sRg.wvBone != sRg.bone || sRg.wv.size() != o.mesh.p.size())
+        {
+            sRg.wvRig = r;
+            sRg.wvBone = sRg.bone;
+            sRg.wv.assign(o.mesh.p.size(), 0.f);
+            S32 j = -1;
+            for (size_t i = 0; i < r->skin.joints.size(); ++i) if (r->skin.joints[i] == sRg.bone) j = (S32)i;
+            if (j >= 0)
+                for (size_t v = 0; v < r->skin.weights.size() && v < sRg.wv.size(); ++v)
+                    for (const auto& jw : r->skin.weights[v]) if (jw.first == j) sRg.wv[v] = (F32)jw.second;
+        }
+        return &sRg.wv;
+    }
+    void rigWeightsDirty() { sRg.wvRig = nullptr; }
+    // blue (none) .. green .. yellow .. red (all)
+    void rigHeat(F32 w, F32& r, F32& g, F32& b)
+    {
+        w = llclamp(w, 0.f, 1.f);
+        if (w <= 0.f) { r = 0.06f; g = 0.08f; b = 0.32f; return; }
+        if (w < 0.33f) { const F32 t = w / 0.33f; r = 0.f; g = 0.35f + 0.55f * t; b = 0.9f - 0.6f * t; return; }
+        if (w < 0.66f) { const F32 t = (w - 0.33f) / 0.33f; r = t; g = 0.9f; b = 0.3f * (1.f - t); return; }
+        const F32 t = (w - 0.66f) / 0.34f;
+        r = 1.f; g = 0.9f * (1.f - t); b = 0.f;
+    }
+
+    // ---- the commands
+    LLSD rigLLSD();
+    void rigStart(Obj& o, const LLSD& a)
+    {
+        auto r = std::make_shared<RigObj>();
+        S32 body = sRg.body;
+        if (a.has("body")) { const S32 b = a["body"].isString() ? MR::bodyFromId(a["body"].asString()) : (S32)a["body"].asInteger(); if (b >= 0) body = llclamp(b, 0, (S32)MR::BODY_COUNT - 1); }
+        sRg.body = body;
+        const MR::BodyDef& bd = MR::bodyDef(body);
+        r->body = body;
+        r->sets = bd.sets;
+        r->fingers = bd.fingers;
+        r->rigid = bd.rigid;
+        r->keepProportions = true;
+        if (o.rig && o.rig->body == body) { r->sets = o.rig->sets; r->fingers = o.rig->fingers; r->faceWeights = o.rig->faceWeights; r->keepProportions = o.rig->keepProportions; r->fitted = o.rig->fitted; r->rigid = o.rig->rigid; }
+        if (o.rig) r->frame = o.rig->frame;
+        if (a.has("sets")) r->sets = (U32)a["sets"].asInteger() & MR::SET_ALL;
+        if (a.has("fingers")) r->fingers = llclamp((S32)a["fingers"].asInteger(), 0, 5);
+        if (a.has("facing")) r->frame.facing = (F32)a["facing"].asReal();
+        std::string err;
+        MR::Points mk;
+        if (!MR::guessMarkers(o.mesh, r->frame, r->sets, r->fingers, r->body, mk, err)) { sL.hint = "No guess for this shape (" + err + "): place the markers by hand."; }
+        r->markers = mk;
+        r->stage = 0;
+        o.rig = r;
+        sRg.marker = "pelvis";
+        sRg.tool = RT_MARKER;
+        sL.hint = std::string(bd.name) + ": markers placed by a first guess. Drag each one onto its joint in the front and side views (Numpad 1 / 3), then Fit.";
+    }
+
+    LLSD rigFit(Obj& o)
+    {
+        if (!o.rig) return fail("no_rig");
+        RigObj* r = rigEdit(o);
+        MR::Points mr;
+        for (const auto& kv : r->markers) mr[kv.first] = MR::toRig(r->frame, kv.second);
+        std::string err;
+        MR::Points joints;
+        if (!MR::fit(rigSkel(), mr, r->sets, r->fingers, joints, err)) return fail(err == "pelvis" ? std::string("place the pelvis marker first") : err);
+        r->joints = joints;
+        if (r->stage < 1) r->stage = 1;
+        if (r->stage >= 2) MR::setBinds(r->skin, rigSkel(), r->joints);
+        sL.hint = "Skeleton fitted: " + std::to_string(joints.size()) + " joints. Bind gives the mesh its weights.";
+        changed();
+        return LLSD().with("ok", true);
+    }
+
+    LLSD rigBind(Obj& o, const LLSD& a)
+    {
+        if (!o.rig) return fail("no_rig");
+        if (sRg.job) return fail("busy");
+        if (o.rig->stage < 1 || o.rig->joints.empty()) { const LLSD f = rigFit(o); if (f.has("ok") && !f["ok"].asBoolean()) return f; }
+        RigObj* r = rigEdit(o);
+        if (a.has("faceWeights")) r->faceWeights = a["faceWeights"].asBoolean();
+        auto job = std::make_shared<RigJob>();
+        job->objId = o.id;
+        job->objVer = o.ver;
+        job->topo = topoSig(o.mesh);
+        job->P = rigPoints(o, *r);
+        job->T = MR::triangles(o.mesh);
+        job->joints = r->joints;
+        job->bo.sets = r->sets;
+        job->bo.fingers = r->fingers;
+        job->bo.faceWeights = r->faceWeights;
+        job->bo.body = r->body;
+        job->bo.rigid = r->rigid;
+        const MR::Skeleton* sk = &rigSkel();
+        sRg.job = job;
+        std::thread([job, sk]()
+        {
+            job->ok = MR::bind(job->P, job->T, *sk, job->joints, job->bo, job->out, job->err, &job->progress, &job->cancel);
+            job->done = true;
+        }).detach();
+        sL.hint = "Binding: weights from the nearest bones over the surface...";
+        changed();
+        return LLSD().with("ok", true).with("started", true);
+    }
+
+    // the bind's result, on the main thread: into SL's pose, fitted mesh, the rig updated
+    void rigBindFinish()
+    {
+        std::shared_ptr<RigJob> job = sRg.job;
+        if (!job || !job->done) return;
+        sRg.job.reset();
+        Obj* o = nullptr;
+        for (auto& x : sL.objs) if (x.id == job->objId) o = &x;
+        if (!o || !o->rig) return;
+        if (!job->ok)
+        {
+            sL.hint = job->err == "cancelled" ? std::string("Bind cancelled.") : "Bind failed (" + job->err + ").";
+            changed();
+            return;
+        }
+        pushUndo();
+        RigObj* r = rigEdit(*o);
+        r->skin = job->out;
+        r->joints = job->joints;
+        r->notes.clear();
+        // into Second Life's pose (and SL's proportions when asked): the mesh moves with its weights
+        std::vector<V3> P = job->P;
+        const bool sameMesh = o->ver == job->objVer;
+        if (sameMesh)
+        {
+            if (MR::bodyDef(r->body).straighten) MR::straighten(rigSkel(), r->joints, !r->keepProportions, r->skin, P, r->notes);
+            else r->notes.push_back("Kept in its own pose: animations made for it (Motion Lab, Animesh) drive it; upload it with joint positions.");
+            if (r->rigid) r->notes.push_back("Rigid parts: each separate piece follows one bone.");
+            for (size_t i = 0; i < o->mesh.p.size() && i < P.size(); ++i) o->mesh.p[i] = MR::fromRig(r->frame, P[i]);
+            // the markers follow their joints
+            for (const auto* d : rigMarkerList(*r))
+            {
+                auto j = r->joints.find(std::string(d->bone) + (d->atEnd ? ".end" : ""));
+                if (j != r->joints.end()) r->markers[d->id] = MR::fromRig(r->frame, j->second);
+            }
+            touch(*o);
+        }
+        MR::setBinds(r->skin, rigSkel(), r->joints);
+        if (r->fitted && !rigVolumes().empty())
+        {
+            std::vector<double> flat;
+            flat.reserve(P.size() * 3);
+            for (const V3& p : P) { flat.push_back(p.x); flat.push_back(p.y); flat.push_back(p.z); }
+            const MGCreatorWeights::Mat I = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+            MGCreatorWeights::toFitted(r->skin, flat, I, rigVolumes(), r->fittedShare);
+        }
+        MGCreatorWeights::limit(r->skin, 4, 0.01);
+        r->stage = 2;
+        r->stalePos = false;
+        r->topo = job->topo;
+        r->bindPos = P;
+        r->bindTris = job->T;
+        r->ver = sameMesh ? o->ver : job->objVer;   // edited meanwhile: rigSync carries the weights to the new points
+        if (sRg.bone.empty() || std::find(r->skin.joints.begin(), r->skin.joints.end(), sRg.bone) == r->skin.joints.end()) sRg.bone = "mChest";
+        rigWeightsDirty();
+        sRg.tool = RT_PAINT;
+        std::string h = "Bound: " + std::to_string(r->skin.joints.size()) + " bones. Test it on your avatar, then fix with the weight brushes (Ctrl+click picks a bone).";
+        for (const auto& n : r->notes) h += " " + n;
+        sL.hint = h;
+        changed();
+    }
+
+    // a dab of the weight brush around an agent point
+    void rigDab(Obj& o, RigObj& r, const LLVector3& at, F32 radius)
+    {
+        if (sRg.bone.empty() || r.stage < 2) return;
+        const S32 j = MR::jointIndex(r.skin, sRg.bone, MR::translate(V3()));
+        MR::setBinds(r.skin, rigSkel(), r.joints);
+        if (sRg.tool == RT_SMOOTH && (sRg.nbObj != o.id || sRg.nbVer != o.ver || sRg.nb.size() != o.mesh.p.size()))
+        {
+            sRg.nbObj = o.id;
+            sRg.nbVer = o.ver;
+            sRg.nb.assign(o.mesh.p.size(), std::vector<int>());
+            for (const auto& f : o.mesh.f)
+                for (size_t i = 0; i < f.v.size(); ++i)
+                {
+                    const int a = f.v[i], b = f.v[(i + 1) % f.v.size()];
+                    sRg.nb[(size_t)a].push_back(b);
+                    sRg.nb[(size_t)b].push_back(a);
+                }
+        }
+        std::vector<LLVector3> W;
+        worldVerts(o, W);
+        const F32 r2 = radius * radius;
+        if (r.skin.weights.size() < o.mesh.p.size()) r.skin.weights.resize(o.mesh.p.size());
+        for (size_t v = 0; v < W.size(); ++v)
+        {
+            const F32 d2 = (W[v] - at).lengthSquared();
+            if (d2 > r2) continue;
+            const F32 t = 1.f - sqrtf(d2) / radius;
+            const F32 f = t * t * (3.f - 2.f * t) * sRg.strength;
+            F32 cur = 0.f;
+            for (const auto& jw : r.skin.weights[v]) if (jw.first == j) cur = (F32)jw.second;
+            F32 target = sRg.tool == RT_ERASE ? 0.f : 1.f;
+            if (sRg.tool == RT_SMOOTH)
+            {
+                F32 acc = 0.f;
+                S32 n = 0;
+                for (int u : sRg.nb[v])
+                {
+                    for (const auto& jw : r.skin.weights[(size_t)u]) if (jw.first == j) acc += (F32)jw.second;
+                    ++n;
+                }
+                if (!n) continue;
+                target = acc / (F32)n;
+            }
+            MR::setWeight(r.skin, v, j, cur + (target - cur) * f);
+        }
+        rigWeightsDirty();
+    }
+
+    // the handle (marker or joint) nearest the mouse, within 12 px
+    std::string rigHandleAt(const Obj& o, const RigObj& r, S32 x, S32 y, bool joints)
+    {
+        std::string best;
+        F32 bd = 144.f;
+        auto test = [&](const std::string& id, const V3& local)
+        {
+            LLCoordGL c;
+            if (!proj(toAgent(o, local), c)) return;
+            const F32 dx = (F32)(c.mX - x), dy = (F32)(c.mY - y), d2 = dx * dx + dy * dy;
+            if (d2 < bd) { bd = d2; best = id; }
+        };
+        if (joints) { for (const auto& kv : r.joints) if (kv.first.find(".end") == std::string::npos) test(kv.first, MR::fromRig(r.frame, kv.second)); }
+        else for (const auto* d : rigMarkerList(r)) { auto it = r.markers.find(d->id); if (it != r.markers.end()) test(d->id, it->second); }
+        return best;
+    }
+
+    // ---- the rig gizmo: the selected marker (Markers) or joint (Joints) moved along the character's
+    // axes or planes; joints also turned with the bones below them
+    struct RigGiz
+    {
+        bool ok = false;
+        bool joint = false;            // a joint (rig space) or a marker (object space)
+        std::string id;
+        LLVector3 O;                   // the handle, agent space
+        LLVector3 ax[3];               // the character's forward, left, up (agent space)
+        F32 len = 0.f;
+        LLCoordGL o, tip[3], plane[3];
+        std::vector<LLCoordGL> ring[3];
+        S32 hover = 0;
+        // the drag
+        S32 part = 0;                  // 1..3 axis, 4..6 plane, 7 free, 11..13 ring
+        LLVector3 pressPt;             // where the mouse took hold (agent)
+        LLVector3 pressVec;            // rings: from the centre to the press point
+        std::map<std::string, V3> orig;   // the moved handles as they were (markers: object space; joints: rig space)
+        std::set<std::string> mine;       // of them, the selected ones (the rest: their other sides)
+        LLQuaternion poseLocal, poseParent;   // Pose: the bone's own turn and its parents' at the press
+    };
+    RigGiz sGz;
+
+    // the joint and every joint under it (with the bones' ends)
+    std::vector<std::string> rigBelow(const RigObj& r, const std::string& bone)
+    {
+        const MR::Skeleton& sk = rigSkel();
+        std::vector<std::string> out(1, bone);
+        for (size_t h = 0; h < out.size(); ++h)
+        {
+            const S32 b = sk.find(out[h]);
+            if (b < 0) continue;
+            for (S32 c : sk.children(b))
+                if (!sk.bones[(size_t)c].volume && r.joints.count(sk.bones[(size_t)c].name)) out.push_back(sk.bones[(size_t)c].name);
+        }
+        const size_t n = out.size();
+        for (size_t i = 0; i < n; ++i) if (r.joints.count(out[i] + ".end")) out.push_back(out[i] + ".end");
+        return out;
+    }
+
+    void rigGizBuild(const Obj& o, const RigObj& r)
+    {
+        sGz.ok = false;
+        if (sRg.tool != RT_MARKER && sRg.tool != RT_JOINT) return;
+        V3 local;
+        if (sRg.tool == RT_JOINT)
+        {
+            const MR::Points& J = rigShownJoints(o, r);
+            auto it = J.find(sRg.bone);
+            if (sRg.bone.empty() || it == J.end() || r.stage < 1) return;
+            local = MR::fromRig(r.frame, it->second);
+            sGz.joint = true;
+            sGz.id = sRg.bone;
+        }
+        else
+        {
+            auto it = r.markers.find(sRg.marker);
+            if (sRg.marker.empty() || it == r.markers.end()) return;
+            local = it->second;
+            sGz.joint = false;
+            sGz.id = sRg.marker;
+        }
+        sGz.O = toAgent(o, local);
+        for (int k = 0; k < 3; ++k)
+        {
+            const V3 d = MR::dirFromRig(r.frame, V3(k == 0 ? 1.f : 0.f, k == 1 ? 1.f : 0.f, k == 2 ? 1.f : 0.f));
+            sGz.ax[k] = L3(d) * o.rot;
+            sGz.ax[k].normVec();
+        }
+        LLViewerCamera* cam = LLViewerCamera::getInstance();
+        if (!proj(sGz.O, sGz.o)) return;
+        sGz.len = llclamp((cam->getOrigin() - sGz.O).length() * 0.12f, 0.01f, 8.f);
+        const bool rot = sGz.joint;
+        for (int k = 0; k < 3; ++k)
+        {
+            if (!proj(sGz.O + sGz.ax[k] * sGz.len, sGz.tip[k])) return;
+            proj(sGz.O + (sGz.ax[(k + 1) % 3] + sGz.ax[(k + 2) % 3]) * (sGz.len * 0.32f), sGz.plane[k]);
+            sGz.ring[k].clear();
+            if (rot)
+            {
+                const LLVector3& u = sGz.ax[(k + 1) % 3];
+                const LLVector3& w = sGz.ax[(k + 2) % 3];
+                for (int i = 0; i <= 48; ++i)
+                {
+                    const F32 a = (F32)i / 48.f * F_TWO_PI;
+                    LLCoordGL c;
+                    if (proj(sGz.O + (u * cosf(a) + w * sinf(a)) * (sGz.len * (sRg.posing ? 1.f : 0.72f)), c)) sGz.ring[k].push_back(c);
+                }
+            }
+        }
+        sGz.ok = true;
+    }
+
+    S32 rigGizPart(S32 x, S32 y)
+    {
+        if (!sGz.ok) return 0;
+        auto near2 = [&](const LLCoordGL& c, F32 rr) { const F32 dx = (F32)(c.mX - x), dy = (F32)(c.mY - y); return dx * dx + dy * dy <= rr * rr; };
+        auto ringAt = [&]() -> S32
+        {
+            S32 best = 0;
+            F32 bd = 36.f;
+            for (int k = 0; k < 3; ++k)
+                for (size_t i = 1; i < sGz.ring[k].size(); ++i) { const F32 d = segDist2(x, y, sGz.ring[k][i - 1], sGz.ring[k][i]); if (d < bd) { bd = d; best = k + 11; } }
+            return best;
+        };
+        if (sGz.joint && sRg.posing) return ringAt();
+        for (int k = 0; k < 3; ++k) if (near2(sGz.tip[k], 11.f)) return k + 1;
+        for (int k = 0; k < 3; ++k) if (near2(sGz.plane[k], 8.f)) return k + 4;
+        if (near2(sGz.o, 9.f)) return 7;
+        if (sGz.joint) { const S32 rg = ringAt(); if (rg) return rg; }
+        for (int k = 0; k < 3; ++k) if (segDist2(x, y, sGz.o, sGz.tip[k]) < 25.f) return k + 1;
+        return 0;
+    }
+
+    // where the mouse ray meets what the part moves on (agent space)
+    bool rigGizPoint(S32 part, S32 x, S32 y, LLVector3& out)
+    {
+        LLVector3 org, dir;
+        mouseRay(x, y, org, dir);
+        LLVector3 n;
+        if (part >= 1 && part <= 3)
+        {
+            // the point of the axis nearest the mouse ray
+            const LLVector3 d = sGz.ax[part - 1], w0 = sGz.O - org;
+            const F32 a = d * d, b = d * dir, c = dir * dir, dd = d * w0, e = dir * w0;
+            const F32 den = a * c - b * b;
+            if (fabsf(den) < 1e-8f) return false;
+            out = sGz.O + d * ((b * e - c * dd) / den);
+            return true;
+        }
+        if (part >= 4 && part <= 6) n = sGz.ax[part - 4];
+        else if (part >= 11 && part <= 13) n = sGz.ax[part - 11];
+        else n = LLViewerCamera::getInstance()->getAtAxis();
+        const F32 dn = dir * n;
+        if (fabsf(dn) < 1e-5f) return false;
+        out = org + dir * (((sGz.O - org) * n) / dn);
+        return true;
+    }
+
+    bool rigGizPress(Obj& o, S32 x, S32 y)
+    {
+        rigGizBuild(o, *o.rig);
+        const S32 part = rigGizPart(x, y);
+        if (!part || !rigGizPoint(part, x, y, sGz.pressPt)) return false;
+        const RigObj& r = *o.rig;
+        sGz.part = part;
+        sGz.pressVec = sGz.pressPt - sGz.O;
+        sGz.orig.clear();
+        sGz.mine.clear();
+        sRg.moved = false;
+        sRg.pressX = x;
+        sRg.pressY = y;
+        if (sRg.posing && sGz.joint)
+        {
+            // the bone's world turn and its parent's at the press
+            sGz.poseLocal = sRg.pose.count(sGz.id) ? sRg.pose[sGz.id] : LLQuaternion();
+            sGz.poseParent = LLQuaternion();
+            const MR::Skeleton& sk = rigSkel();
+            std::vector<std::string> chain;
+            for (S32 b = sk.find(sGz.id); b >= 0; b = sk.bones[(size_t)b].parent) chain.push_back(sk.bones[(size_t)b].name);
+            for (size_t i = chain.size(); i-- > 1;) { auto q = sRg.pose.find(chain[i]); if (q != sRg.pose.end()) sGz.poseParent = q->second * sGz.poseParent; }
+            sRg.drag = 4;
+            return true;
+        }
+        std::set<std::string> ids = sRg.sel;
+        ids.insert(sGz.id);
+        if (sGz.joint)
+        {
+            const bool chain = sRg.gizChildren || sRg.gizRotate;
+            for (const auto& id : ids)
+            {
+                if (!r.joints.count(id)) continue;
+                for (const auto& j : chain ? rigBelow(r, id) : std::vector<std::string>(1, id)) { sGz.orig[j] = r.joints.at(j); sGz.mine.insert(j); }
+            }
+            if (sRg.sym)
+                for (const auto& id : ids)
+                {
+                    const std::string mn = MR::mirrorName(id);
+                    if (mn == id || ids.count(mn) || !r.joints.count(mn)) continue;
+                    for (const auto& j : chain ? rigBelow(r, mn) : std::vector<std::string>(1, mn)) if (!sGz.mine.count(j)) sGz.orig[j] = r.joints.at(j);
+                }
+        }
+        else
+        {
+            for (const auto& id : ids) if (r.markers.count(id)) { sGz.orig[id] = r.markers.at(id); sGz.mine.insert(id); }
+            if (sRg.sym)
+                for (const auto& id : ids)
+                {
+                    const MR::MarkerDef* d = MR::markerDef(id);
+                    if (d && *d->mirror && !ids.count(d->mirror) && r.markers.count(d->mirror)) sGz.orig[d->mirror] = r.markers.at(d->mirror);
+                }
+        }
+        sRg.drag = 4;
+        return true;
+    }
+
+    void rigGizDrag(Obj& o, S32 x, S32 y, MASK mask)
+    {
+        LLVector3 q;
+        if (!rigGizPoint(sGz.part, x, y, q)) return;
+        if (!sRg.moved)
+        {
+            const S32 dx = x - sRg.pressX, dy = y - sRg.pressY;
+            if (dx * dx + dy * dy < 9) return;
+            sRg.moved = true;
+            if (!sRg.posing) pushUndo();
+        }
+        if (sRg.posing && sGz.joint && sGz.part >= 11)
+        {
+            // the bone turned about the ring's axis, in place: world' = world * turn, local' = world' * ~parent
+            const LLVector3 axis = sGz.ax[sGz.part - 11];
+            LLVector3 a = sGz.pressVec, b = q - sGz.O;
+            a -= axis * (a * axis);
+            b -= axis * (b * axis);
+            if (a.lengthSquared() < 1e-10f || b.lengthSquared() < 1e-10f) return;
+            a.normVec();
+            b.normVec();
+            F32 ang = atan2f((a % b) * axis, a * b) * ((mask & MASK_SHIFT) ? 0.2f : 1.f);
+            if (mask & MASK_CONTROL) ang = ll_round(ang / (5.f * DEG_TO_RAD)) * (5.f * DEG_TO_RAD);
+            const RigObj& rr = *o.rig;
+            const V3 axR = MM::norm(MR::dirToRig(rr.frame, M3(axis * ~o.rot)));
+            const LLQuaternion turn(ang, L3(axR));
+            const LLQuaternion world = sGz.poseLocal * sGz.poseParent;
+            const LLQuaternion local = (world * turn) * ~sGz.poseParent;
+            sRg.pose[sGz.id] = local;
+            const std::string mn = MR::mirrorName(sGz.id);
+            if (sRg.sym && mn != sGz.id && rr.joints.count(mn)) sRg.pose[mn] = LLQuaternion(-local.mQ[VX], local.mQ[VY], -local.mQ[VZ], local.mQ[VW]);
+            ++sRg.poseVer;
+            changed();
+            return;
+        }
+        RigObj* r = rigEdit(o);
+        const F32 fine = (mask & MASK_SHIFT) ? 0.2f : 1.f;
+        // the move or the turn, in the character's own axes (rig space); the mirror side mirrored
+        auto isMine = [&](const std::string& id) { return sGz.mine.count(id) > 0; };
+        if (sGz.part >= 11)
+        {
+            const LLVector3 axis = sGz.ax[sGz.part - 11];
+            LLVector3 a = sGz.pressVec, b = q - sGz.O;
+            a -= axis * (a * axis);
+            b -= axis * (b * axis);
+            if (a.lengthSquared() < 1e-10f || b.lengthSquared() < 1e-10f) return;
+            a.normVec();
+            b.normVec();
+            F32 ang = atan2f((a % b) * axis, a * b) * fine;
+            if (mask & MASK_CONTROL) ang = ll_round(ang / (5.f * DEG_TO_RAD)) * (5.f * DEG_TO_RAD);
+            const V3 axR = MR::dirToRig(r->frame, M3(axis * ~o.rot));
+            const V3 cR = sGz.orig.count(sGz.id) ? sGz.orig[sGz.id] : V3();
+            for (const auto& kv : sGz.orig)
+            {
+                const bool mirror = !isMine(kv.first);
+                V3 ax2 = axR, c2 = cR;
+                F32 a2 = ang;
+                if (mirror) { ax2 = V3(-axR.x, axR.y, -axR.z); c2 = V3(cR.x, -cR.y, cR.z); }
+                // Rodrigues about ax2 through c2
+                const V3 v = kv.second - c2, k = MM::norm(ax2);
+                const F32 cs = cosf(a2), sn = sinf(a2);
+                const V3 rv = v * cs + MM::cross(k, v) * sn + k * (MM::dot(k, v) * (1.f - cs));
+                r->joints[kv.first] = c2 + rv;
+            }
+        }
+        else
+        {
+            LLVector3 dl = (q - sGz.pressPt) * fine;
+            if (mask & MASK_CONTROL) for (int k = 0; k < 3; ++k) dl.mV[k] = ll_round(dl.mV[k] / 0.005f) * 0.005f;
+            const V3 dLocal = M3(dl * ~o.rot);
+            const V3 dRig = MR::dirToRig(r->frame, dLocal);
+            for (const auto& kv : sGz.orig)
+            {
+                const bool mirror = !isMine(kv.first);
+                if (sGz.joint) r->joints[kv.first] = kv.second + (mirror ? V3(dRig.x, -dRig.y, dRig.z) : dRig);
+                else r->markers[kv.first] = mirror ? MR::fromRig(r->frame, MR::toRig(r->frame, kv.second) + V3(dRig.x, -dRig.y, dRig.z)) : kv.second + dLocal;
+            }
+        }
+        changed();
+    }
+
+    void rigGizDraw()
+    {
+        if (!sGz.ok) return;
+        auto colOf = [&](S32 part, S32 k) { return sGz.hover == part || sGz.part == part ? LLColor4(1.f, 0.95f, 0.4f, 1.f) : C_AX[k]; };
+        if (sGz.joint)
+        {
+            for (int k = 0; k < 3; ++k)
+            {
+                const LLColor4 c = colOf(k + 11, k);
+                for (size_t i = 1; i < sGz.ring[k].size(); ++i)
+                {
+                    gl_line_2d(sGz.ring[k][i - 1].mX, sGz.ring[k][i - 1].mY, sGz.ring[k][i].mX, sGz.ring[k][i].mY, c);
+                    if (sGz.hover == k + 11 || sGz.part == k + 11) gl_line_2d(sGz.ring[k][i - 1].mX + 1, sGz.ring[k][i - 1].mY, sGz.ring[k][i].mX + 1, sGz.ring[k][i].mY, c);
+                }
+            }
+            if (sRg.posing) return;
+        }
+        for (int k = 0; k < 3; ++k)
+        {
+            const LLColor4 c = colOf(k + 1, k);
+            gl_line_2d(sGz.o.mX, sGz.o.mY, sGz.tip[k].mX, sGz.tip[k].mY, c);
+            gl_line_2d(sGz.o.mX + 1, sGz.o.mY, sGz.tip[k].mX + 1, sGz.tip[k].mY, c);
+            const LLCoordGL& t = sGz.tip[k];
+            F32 dx = (F32)(t.mX - sGz.o.mX), dy = (F32)(t.mY - sGz.o.mY);
+            const F32 l = llmax(sqrtf(dx * dx + dy * dy), 1.f);
+            dx /= l; dy /= l;
+            const S32 bx = t.mX - ll_round(dx * 12.f), by = t.mY - ll_round(dy * 12.f);
+            gl_triangle_2d(t.mX + ll_round(dx * 4.f), t.mY + ll_round(dy * 4.f), bx + ll_round(-dy * 5.f), by + ll_round(dx * 5.f), bx - ll_round(-dy * 5.f), by - ll_round(dx * 5.f), c, true);
+            const LLCoordGL& p = sGz.plane[k];
+            const LLColor4 pc = sGz.hover == k + 4 || sGz.part == k + 4 ? LLColor4(1.f, 0.95f, 0.4f, 0.9f) : LLColor4(C_AX[k].mV[0], C_AX[k].mV[1], C_AX[k].mV[2], 0.55f);
+            gl_rect_2d(p.mX - 5, p.mY + 5, p.mX + 5, p.mY - 5, pc, true);
+        }
+        gGL.color4fv((sGz.hover == 7 || sGz.part == 7 ? LLColor4(1.f, 0.95f, 0.4f, 1.f) : LLColor4(0.95f, 0.95f, 1.f, 0.9f)).mV);
+        gl_circle_2d((F32)sGz.o.mX, (F32)sGz.o.mY, 6.f, 20, false);
+    }
+
+    // ---- bones drawn as solid shapes (a diamond from the joint to the tip, like Blender's and
+    // Character Creator's), picked by their shape; several can be selected
+    struct RigBoneShape { std::string name; LLVector3 h, t, ring[4]; F32 depth = 0.f; };
+    std::vector<RigBoneShape> rigBoneShapes(const Obj& o, const RigObj& r)
+    {
+        std::vector<RigBoneShape> out;
+        const MR::Skeleton& sk = rigSkel();
+        const LLVector3 eye = LLViewerCamera::getInstance()->getOrigin();
+        const MR::Points& J = rigShownJoints(o, r);
+        for (const auto& kv : J)
+        {
+            if (kv.first.find(".end") != std::string::npos) continue;
+            const S32 b = sk.find(kv.first);
+            if (b < 0 || sk.bones[(size_t)b].volume || !rigBoneShown(r, kv.first)) continue;
+            V3 tip;
+            if (!MR::boneTip(sk, J, kv.first, tip)) continue;
+            RigBoneShape s;
+            s.name = kv.first;
+            s.h = toAgent(o, MR::fromRig(r.frame, kv.second));
+            s.t = toAgent(o, MR::fromRig(r.frame, tip));
+            LLVector3 d = s.t - s.h;
+            const F32 L = d.normVec();
+            if (L < 1e-5f) continue;
+            LLVector3 ref = fabsf(d.mV[VZ]) < 0.9f ? LLVector3::z_axis : LLVector3::x_axis;
+            LLVector3 u = d % ref;
+            u.normVec();
+            const LLVector3 v = d % u;
+            const F32 w = llclamp(L * 0.11f, 0.003f, 0.07f);
+            const LLVector3 c = s.h + d * (L * 0.18f);
+            s.ring[0] = c + u * w; s.ring[1] = c + v * w; s.ring[2] = c - u * w; s.ring[3] = c - v * w;
+            s.depth = ((s.h + s.t) * 0.5f - eye).length();
+            out.push_back(s);
+        }
+        std::sort(out.begin(), out.end(), [](const RigBoneShape& a, const RigBoneShape& b) { return a.depth > b.depth; });
+        return out;
+    }
+    bool rigSelected(const std::string& id) { return sRg.sel.count(id) > 0; }
+
+    void rigDrawBones(const Obj& o, const RigObj& r)
+    {
+        const LLVector3 eye = LLViewerCamera::getInstance()->getOrigin();
+        for (const auto& s : rigBoneShapes(o, r))
+        {
+            LLCoordGL H, T, R[4];
+            if (!proj(s.h, H) || !proj(s.t, T)) continue;
+            bool ok = true;
+            for (int k = 0; k < 4; ++k) ok = ok && proj(s.ring[k], R[k]);
+            if (!ok) continue;
+            const bool act = s.name == sRg.bone && sRg.tool != RT_MARKER;
+            const bool sel = rigSelected(s.name) && sRg.tool != RT_MARKER;
+            const bool hov = s.name == sRg.hoverBone;
+            const bool left = s.name.find("Left") != std::string::npos, right = s.name.find("Right") != std::string::npos;
+            LLColor4 base = act ? LLColor4(1.f, 0.82f, 0.35f, 1.f) : (sel ? LLColor4(1.f, 0.6f, 0.2f, 1.f)
+                          : (left ? LLColor4(0.35f, 0.78f, 1.f, 1.f) : (right ? LLColor4(1.f, 0.62f, 0.38f, 1.f) : LLColor4(0.78f, 0.82f, 0.9f, 1.f))));
+            if (hov && !act) base = base * 0.6f + LLColor4(1.f, 1.f, 1.f, 1.f) * 0.4f;
+            // the eight faces, lit by how much they face you
+            for (int k = 0; k < 4; ++k)
+            {
+                const int k2 = (k + 1) % 4;
+                for (int end = 0; end < 2; ++end)
+                {
+                    const LLVector3& apex = end ? s.t : s.h;
+                    LLVector3 n = (s.ring[k] - apex) % (s.ring[k2] - apex);
+                    n.normVec();
+                    LLVector3 toEye = eye - apex;
+                    toEye.normVec();
+                    F32 f = fabsf(n * toEye);
+                    const F32 lit = 0.35f + 0.65f * f;
+                    const LLCoordGL& A = end ? T : H;
+                    gl_triangle_2d(A.mX, A.mY, R[k].mX, R[k].mY, R[k2].mX, R[k2].mY,
+                                   LLColor4(base.mV[0] * lit, base.mV[1] * lit, base.mV[2] * lit, act || sel ? 0.75f : 0.45f), TRUE);
+                }
+            }
+            const LLColor4 edge = act ? LLColor4(1.f, 1.f, 1.f, 1.f) : LLColor4(base.mV[0], base.mV[1], base.mV[2], 0.95f);
+            for (int k = 0; k < 4; ++k)
+            {
+                gl_line_2d(H.mX, H.mY, R[k].mX, R[k].mY, edge);
+                gl_line_2d(T.mX, T.mY, R[k].mX, R[k].mY, edge);
+                gl_line_2d(R[k].mX, R[k].mY, R[(k + 1) % 4].mX, R[(k + 1) % 4].mY, edge);
+            }
+            // the joint: a ball you can grab
+            gGL.color4f(0.f, 0.f, 0.f, 0.55f);
+            gl_circle_2d((F32)H.mX, (F32)H.mY, act ? 6.5f : 5.f, 14, true);
+            gGL.color4fv((act ? LLColor4::white : edge).mV);
+            gl_circle_2d((F32)H.mX, (F32)H.mY, act ? 5.f : 3.5f, 14, true);
+            if (hov || act) text(s.name, T.mX + 8, T.mY - 4, LLColor4::white);
+        }
+    }
+
+    // the bone under the mouse: a joint's ball first (within 8 px), else a bone's body; the nearest to you wins a tie
+    std::string rigBoneAt(const Obj& o, const RigObj& r, S32 x, S32 y, bool* onJoint = nullptr)
+    {
+        std::string best;
+        F32 bestScore = 1e30f, bestDepth = 1e30f;
+        bool bestJoint = false;
+        for (const auto& s : rigBoneShapes(o, r))
+        {
+            LLCoordGL H, T, R0;
+            if (!proj(s.h, H) || !proj(s.t, T)) continue;
+            const F32 jx = (F32)(H.mX - x), jy = (F32)(H.mY - y), jd = jx * jx + jy * jy;
+            F32 score = 1e30f;
+            bool joint = false;
+            if (jd <= 64.f) { score = jd; joint = true; }
+            else
+            {
+                F32 wpx = 6.f;
+                if (proj(s.ring[0], R0)) wpx = llmax(6.f, sqrtf((F32)((R0.mX - H.mX) * (R0.mX - H.mX) + (R0.mY - H.mY) * (R0.mY - H.mY))));
+                const F32 d2 = segDist2(x, y, H, T);
+                if (d2 <= wpx * wpx) score = 100.f + d2;
+            }
+            if (score >= 1e29f) continue;
+            if (score < bestScore - 1.f || (fabsf(score - bestScore) <= 1.f && s.depth < bestDepth)) { bestScore = score; bestDepth = s.depth; best = s.name; bestJoint = joint; }
+        }
+        if (onJoint) *onJoint = bestJoint;
+        return best;
+    }
+
+    // a marker or joint put in the middle of the limb along the view, where it shows on screen
+    V3 rigDepthCentre(const Obj& o, const V3& local)
+    {
+        const LLVector3 eye = LLViewerCamera::getInstance()->getOrigin();
+        LLVector3 dirA = toAgent(o, local) - eye;
+        dirA.normVec();
+        const V3 d = M3(dirA * ~o.rot);
+        V3 mf, mb;
+        const bool f = MR::midpoint(o.mesh, local, d, mf), b = MR::midpoint(o.mesh, local, d * -1.f, mb);
+        if (f && b)
+        {
+            const V3 front = local + (mf - local) * 2.f, back = local + (mb - local) * 2.f;
+            return (front + back) * 0.5f;
+        }
+        if (f && !b)
+        {
+            // outside, in front of the mesh: into it, the middle between its two walls
+            const V3 entry = local + (mf - local) * 2.f;
+            V3 m2;
+            if (MR::midpoint(o.mesh, entry, d, m2)) return m2;
+        }
+        return local;
+    }
+
+    bool rigMouse(int ev, S32 x, S32 y, MASK mask)
+    {
+        if (ev == 3) { if (sRg.drag == 3) sRg.stroke.reset(); sRg.drag = 0; sGz.part = 0; return false; }
+        if (ev == 2)
+        {
+            if (!sRg.drag) return false;
+            Obj* o = rigObj();
+            if (o && o->rig && sRg.moved && !(sRg.posing && sRg.drag == 4))
+            {
+                RigObj* r = rigEdit(*o);
+                // Midpoint: the dragged markers into the middle of the limb along the view (where they show on screen)
+                if (sRg.drag == 1 && sRg.midpoint)
+                    for (const auto& kv : sRg.dragOrig) if (r->markers.count(kv.first)) r->markers[kv.first] = rigDepthCentre(*o, r->markers[kv.first]);
+                if ((sRg.drag == 2 || (sRg.drag == 4 && sGz.joint)) && r->stage >= 2) MR::setBinds(r->skin, rigSkel(), r->joints);
+                const bool markersMoved = sRg.drag == 1 || (sRg.drag == 4 && !sGz.joint);
+                if (markersMoved && r->stage == 1) rigFit(*o);   // the skeleton follows its markers
+                if (r->stage >= 2) r->stalePos = true;
+                sL.dirty = true;
+            }
+            sRg.drag = 0;
+            sRg.moved = false;
+            sGz.part = 0;
+            sRg.stroke.reset();
+            changed();
+            return true;
+        }
+        if (!rigActive()) { sRg.over = false; return false; }
+        Obj* o = rigObj();
+        sRg.mx = x;
+        sRg.my = y;
+        const Hit h = pickFace(x, y, sL.active);
+        sRg.over = h.obj >= 0;
+        if (sRg.over) { sRg.hitAgent = h.pos; sRg.mpp = metersPerPixel(h.pos); }
+        if (ev == 0 && mapOn()) return mapMouse(x, y);
+        if (!o->rig || mapOn()) return false;
+        const RigObj& rc = *o->rig;
+        if (ev == 1)
+        {
+            if (sRg.drag == 4) { rigGizDrag(*o, x, y, mask); return true; }
+            if (sRg.drag == 1 || sRg.drag == 2)
+            {
+                // nothing moves until the mouse has really moved (a click only selects)
+                if (!sRg.moved)
+                {
+                    const S32 dx = x - sRg.pressX, dy = y - sRg.pressY;
+                    if (dx * dx + dy * dy < 16) return true;
+                    sRg.moved = true;
+                    pushUndo();
+                }
+                // in the plane facing you through the handle, by the mouse's travel (no jump to the surface)
+                const LLVector3 now = sculptPlanePoint(x, y, sRg.pressAgent), was = sculptPlanePoint(sRg.pressX, sRg.pressY, sRg.pressAgent);
+                const F32 fine = (mask & MASK_SHIFT) ? 0.2f : 1.f;
+                const V3 dLocal = M3((now - was) * fine * ~o->rot);
+                RigObj* r = rigEdit(*o);
+                const V3 dRig = MR::dirToRig(r->frame, dLocal);
+                for (const auto& kv : sRg.dragOrig)
+                {
+                    const bool mirror = sRg.dragMirror.count(kv.first) > 0;
+                    if (sRg.drag == 1) r->markers[kv.first] = mirror ? MR::fromRig(r->frame, MR::toRig(r->frame, kv.second) + V3(dRig.x, -dRig.y, dRig.z)) : kv.second + dLocal;
+                    else r->joints[kv.first] = kv.second + (mirror ? V3(dRig.x, -dRig.y, dRig.z) : dRig);
+                }
+                changed();
+                return true;
+            }
+            if (sRg.drag == 3)
+            {
+                if (sRg.over && sRg.stroke) rigDab(*o, *sRg.stroke, h.pos, llmax(sRg.rPx * sRg.mpp, 1e-4f));
+                changed();
+                return true;
+            }
+            // hover: the gizmo, a bone, a marker
+            rigGizBuild(*o, rc);
+            sGz.hover = rigGizPart(x, y);
+            const std::string hb = rc.stage >= 1 && !sRg.test ? rigBoneAt(*o, rc, x, y) : std::string();
+            if (hb != sRg.hoverBone) { sRg.hoverBone = hb; changed(); }
+            if (sGz.hover) { gViewerWindow->setCursor(UI_CURSOR_TOOLTRANSLATE); return true; }
+            if (!hb.empty() && sRg.tool == RT_JOINT) { gViewerWindow->setCursor(UI_CURSOR_HAND); return true; }
+            if (sRg.over) gViewerWindow->setCursor(UI_CURSOR_CROSS);
+            return false;
+        }
+        // a press: the gizmo first
+        const bool shift = (mask & MASK_SHIFT) != 0;
+        if ((sRg.tool == RT_MARKER || sRg.tool == RT_JOINT) && !shift && rigGizPress(*o, x, y)) { changed(); return true; }
+        if ((mask & MASK_CONTROL) && sRg.over && rc.stage >= 2)
+        {
+            // Ctrl+click: the bone with most weight there
+            const V3 lp = toLocal(*o, h.pos);
+            size_t best = 0;
+            F32 bd = 1e30f;
+            for (size_t v = 0; v < o->mesh.p.size(); ++v) { const F32 d = MM::len2(o->mesh.p[v] - lp); if (d < bd) { bd = d; best = v; } }
+            if (best < rc.skin.weights.size())
+            {
+                double w = -1.0;
+                for (const auto& jw : rc.skin.weights[best]) if (jw.second > w) { w = jw.second; sRg.bone = rc.skin.joints[(size_t)jw.first]; }
+                sRg.sel = { sRg.bone };
+                rigWeightsDirty();
+                sL.hint = "Bone: " + sRg.bone;
+                changed();
+            }
+            return true;
+        }
+        // select: a marker (Markers), else a bone by its shape; Shift adds or takes out
+        auto pick = [&](const std::string& id, bool isJoint)
+        {
+            if (isJoint) { sRg.bone = id; rigWeightsDirty(); } else sRg.marker = id;
+            if (shift) { if (sRg.sel.count(id) && sRg.sel.size() > 1) sRg.sel.erase(id); else sRg.sel.insert(id); }
+            else if (!sRg.sel.count(id)) sRg.sel = { id };
+        };
+        auto armDrag = [&](bool joints)
+        {
+            // the selected handles (and their other sides) as they are now; they move once the mouse does
+            sRg.drag = joints ? 2 : 1;
+            sRg.moved = false;
+            sRg.pressX = x;
+            sRg.pressY = y;
+            sRg.dragOrig.clear();
+            sRg.dragMirror.clear();
+            const V3 at = joints ? MR::fromRig(rc.frame, rc.joints.at(joints ? sRg.bone : sRg.marker)) : rc.markers.at(sRg.marker);
+            sRg.pressAgent = toAgent(*o, at);
+            for (const auto& id : sRg.sel)
+            {
+                if (joints)
+                {
+                    if (!rc.joints.count(id)) continue;
+                    for (const auto& j : sRg.gizChildren ? rigBelow(rc, id) : std::vector<std::string>(1, id)) sRg.dragOrig[j] = rc.joints.at(j);
+                }
+                else if (rc.markers.count(id)) sRg.dragOrig[id] = rc.markers.at(id);
+            }
+            if (sRg.sym)
+            {
+                std::map<std::string, V3> extra;
+                for (const auto& kv : sRg.dragOrig)
+                {
+                    std::string m;
+                    if (joints) m = MR::mirrorName(kv.first);
+                    else if (const MR::MarkerDef* d = MR::markerDef(kv.first)) m = d->mirror;
+                    if (m.empty() || m == kv.first || sRg.dragOrig.count(m)) continue;
+                    if (joints ? rc.joints.count(m) > 0 : rc.markers.count(m) > 0) { extra[m] = joints ? rc.joints.at(m) : rc.markers.at(m); sRg.dragMirror.insert(m); }
+                }
+                sRg.dragOrig.insert(extra.begin(), extra.end());
+            }
+        };
+        if (sRg.tool == RT_MARKER)
+        {
+            const std::string id = rigHandleAt(*o, rc, x, y, false);
+            if (!id.empty()) { pick(id, false); armDrag(false); changed(); return true; }
+            if (rc.stage >= 1)
+            {
+                bool onJoint = false;
+                const std::string b = rigBoneAt(*o, rc, x, y, &onJoint);
+                if (!b.empty()) { sRg.tool = RT_JOINT; sRg.sel.clear(); pick(b, true); changed(); return true; }
+            }
+            if (!shift && !sRg.sel.empty()) { sRg.sel.clear(); changed(); }
+            return false;
+        }
+        if (sRg.tool == RT_JOINT && rc.stage >= 1)
+        {
+            bool onJoint = false;
+            const std::string b = rigBoneAt(*o, rc, x, y, &onJoint);
+            if (!b.empty())
+            {
+                pick(b, true);
+                if (onJoint && rigSelected(b) && !sRg.posing) armDrag(true);
+                changed();
+                return true;
+            }
+            if (!shift && !sRg.sel.empty()) { sRg.sel.clear(); changed(); }
+            return false;
+        }
+        // the weight brushes: Shift+click picks a bone by its shape instead of painting
+        if (shift && rc.stage >= 1)
+        {
+            const std::string b = rigBoneAt(*o, rc, x, y);
+            if (!b.empty()) { sRg.bone = b; sRg.sel = { b }; rigWeightsDirty(); sL.hint = "Bone: " + b; changed(); return true; }
+        }
+        if (rc.stage < 2 || !sRg.over || sRg.bone.empty()) return false;
+        if (sRg.test || sRg.posing) { sL.hint = "Stop the test / pose first: the brushes paint the mesh as it rests (Esc)."; changed(); return true; }
+        pushUndo();
+        rigEdit(*o);
+        sRg.stroke = std::const_pointer_cast<RigObj>(o->rig);
+        sRg.drag = 3;
+        rigDab(*o, *sRg.stroke, h.pos, llmax(sRg.rPx * sRg.mpp, 1e-4f));
+        changed();
+        return true;
+    }
+
+    bool rigKey(KEY key, MASK mask)
+    {
+        if (!rigActive() || (mask & (MASK_CONTROL | MASK_ALT))) return false;
+        const bool sh = (mask & MASK_SHIFT) != 0;
+        // Tab / 1-3 would leave the rig for edit mode (a mesh change then moves the weights): the steps instead
+        if (key == KEY_TAB && !sh) { sL.hint = "Rig works on the whole object: Model (Ctrl+1) edits the mesh; the weights follow the edits."; changed(); return true; }
+        if (!sh && key >= '1' && key <= '5') { MGPhoneMeshLab::runCommand("mlab_rig", LLSD().with("step", (S32)(key - '1'))); return true; }
+        if (key == 'N' && !sh) { MGPhoneMeshLab::runCommand("mlab_rig", LLSD().with("op", "next_marker")); return true; }
+        if (key == KEY_ESCAPE)
+        {
+            if (sRg.test) MGPhoneMeshLab::runCommand("mlab_rig", LLSD().with("op", "test").with("on", false));
+            else if (sRg.posing) MGPhoneMeshLab::runCommand("mlab_rig", LLSD().with("posing", false));
+            else if (!sRg.sel.empty()) { sRg.sel.clear(); changed(); }
+            else return false;
+            return true;
+        }
+        if (sh && (key == '[' || key == ']')) { sRg.strength = llclamp(sRg.strength + (key == ']' ? 0.05f : -0.05f), 0.01f, 1.f); changed(); return true; }
+        for (S32 t = 0; t < RT_COUNT; ++t)
+            if (key == (KEY)RT_KEYS[t][0] && !(mask & MASK_SHIFT)) { MGPhoneMeshLab::runCommand("mlab_rig", LLSD().with("tool", t)); return true; }
+        if (key == 'W') { MGPhoneMeshLab::runCommand("mlab_rig", LLSD().with("showWeights", !sRg.showWeights)); return true; }
+        if (key == 'P') { MGPhoneMeshLab::runCommand("mlab_rig", LLSD().with("posing", !sRg.posing)); return true; }
+        if (key == 'A' && !(mask & MASK_SHIFT)) { MGPhoneMeshLab::runCommand("mlab_rig", LLSD().with("showAll", !sRg.showAll)); return true; }
+        if (key == 'C' && !(mask & MASK_SHIFT)) { MGPhoneMeshLab::runCommand("mlab_rig", LLSD().with("gizChildren", !sRg.gizChildren)); return true; }
+        if (key == 'T') { MGPhoneMeshLab::runCommand("mlab_rig", LLSD().with("op", "test").with("on", !sRg.test)); return true; }
+        if (key == '[' || key == ']') { sRg.rPx = llclamp(sRg.rPx * (key == ']' ? 1.15f : 1.f / 1.15f), 4.f, 400.f); changed(); return true; }
+        return false;
+    }
+
+    void rigIdle()
+    {
+        if (const Obj* ao = activeObj())
+            if (ao->id != sRg.selObj)
+            {
+                sRg.selObj = ao->id;
+                sRg.sel.clear();
+                rigTestStop();
+                rigPoseStop();
+                sRg.bone.clear();
+                rigWeightsDirty();
+            }
+        if (sRg.job && sRg.job->done) rigBindFinish();
+        if (sRg.job) changed();   // the progress
+        if (sRg.test)
+        {
+            Obj* o = rigObj();
+            if (!o || !o->rig || o->rig->stage < 2 || sWS != WS_RIG) { rigTestStop(); return; }
+            if (rigPose(*o, *o->rig, sRg.posed)) sRg.posedObj = o->id;
+        }
+        else if (sRg.posing)
+        {
+            Obj* o = rigObj();
+            if (!o || !o->rig || o->rig->stage < 2 || sWS != WS_RIG) { rigPoseStop(); return; }
+            const U32 v = sRg.poseVer * 7919u + o->ver * 31u + (U32)(uintptr_t)o->rig.get();
+            if (v != sRg.posedVer || sRg.posedObj != o->id) { rigPoseCompute(*o, *o->rig); sRg.posedVer = v; }
+        }
+    }
+
+    // ---- what the 3D view draws over the work: markers, the skeleton, the brush, a guide
+    void rigOverlay()
+    {
+        if (!rigOn() || sWS != WS_RIG || !sL.open) return;
+        gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+        LLGLDisable depth(GL_DEPTH_TEST);
+        mapOverlay();
+        Obj* o = rigObj();
+        if (!o || !o->rig || mapOn()) return;
+        const RigObj& r = *o->rig;
+        auto colorOf = [](const std::string& id) -> LLColor4
+        {
+            const bool left = id.size() > 2 && id.compare(id.size() - 2, 2, "_l") == 0;
+            const bool right = id.size() > 2 && id.compare(id.size() - 2, 2, "_r") == 0;
+            if (left) return LLColor4(0.f, 0.83f, 1.f, 1.f);
+            if (right) return LLColor4(1.f, 0.66f, 0.22f, 1.f);
+            return LLColor4(0.95f, 0.95f, 0.85f, 1.f);
+        };
+        // the skeleton (after Fit) as solid bones, not while testing (the mesh moves on your avatar then)
+        if (r.stage >= 1 && !sRg.test) rigDrawBones(*o, r);
+        // the markers (before binding, and with the Markers tool)
+        if (r.stage == 0 || sRg.tool == RT_MARKER)
+            for (const auto* d : rigMarkerList(r))
+            {
+                auto it = r.markers.find(d->id);
+                if (it == r.markers.end()) continue;
+                LLCoordGL c;
+                if (!proj(toAgent(*o, it->second), c)) continue;
+                const bool sel = sRg.marker == d->id;
+                const bool inSel = rigSelected(d->id) && sRg.tool == RT_MARKER;
+                const F32 rad = sel ? 8.f : (d->finger ? 3.5f : (inSel ? 7.f : 6.f));
+                if (inSel && !sel) { gGL.color4f(1.f, 0.82f, 0.35f, 1.f); gl_circle_2d((F32)c.mX, (F32)c.mY, rad + 3.f, 18, false); }
+                gGL.color4f(0.f, 0.f, 0.f, 0.6f);
+                gl_circle_2d((F32)c.mX, (F32)c.mY, rad + 1.5f, 16, true);
+                gGL.color4fv(colorOf(d->id).mV);
+                gl_circle_2d((F32)c.mX, (F32)c.mY, rad, 16, true);
+                if (sel) text(MR::markerLabel(*d, r.body), c.mX + 12, c.mY - 4, LLColor4::white);
+            }
+        // the guide for the selected marker: where it goes, on SL's skeleton seen from the front
+        if (r.stage < 2 && !sRg.marker.empty())
+        {
+            const MR::MarkerDef* d = MR::markerDef(sRg.marker);
+            const MR::Skeleton& sk = rigSkel();
+            const LLRect vr = gViewerWindow->getWorldViewRectScaled();
+            const LLRect box(vr.mRight - 190, vr.mTop - 70, vr.mRight - 30, vr.mTop - 290);
+            gl_rect_2d(box, LLColor4(0.03f, 0.05f, 0.08f, 0.82f), true);
+            gl_rect_2d(box, LLColor4(0.f, 0.83f, 1.f, 0.5f), false);
+            const bool human = r.body == MR::BODY_HUMANOID || r.body == MR::BODY_ROBOT;
+            if (human)
+            {
+                // Second Life's skeleton from the front, the marker's place lit
+                auto at = [&](const V3& w) { return LLCoordGL(box.getCenterX() + ll_round(-w.y * 92.f), box.mBottom + 22 + ll_round(w.z * 98.f)); };
+                for (const auto& B : sk.bones)
+                {
+                    if (B.volume || B.parent < 0 || !MR::inSets(B, r.sets) || (!B.base && MR::setOf(B) == MR::SET_FACE)) continue;
+                    const LLCoordGL a = at(B.world), c = at(sk.bones[(size_t)B.parent].world);
+                    gl_line_2d(c.mX, c.mY, a.mX, a.mY, LLColor4(0.7f, 0.75f, 0.8f, 0.6f));
+                }
+                const S32 b = d ? sk.find(d->bone) : -1;
+                if (b >= 0)
+                {
+                    const LLCoordGL c = at(sk.bones[(size_t)b].world + (d->atEnd ? sk.bones[(size_t)b].end : V3()));
+                    gGL.color4fv(colorOf(d->id).mV);
+                    gl_circle_2d((F32)c.mX, (F32)c.mY, 5.f, 12, true);
+                }
+            }
+            else
+            {
+                // the character's own markers seen from the side, the one being placed lit
+                V3 lo(1e30f, 1e30f, 1e30f), hi(-1e30f, -1e30f, -1e30f);
+                std::vector<std::pair<std::string, V3>> pts;
+                for (const auto* md : rigMarkerList(r))
+                {
+                    auto it = r.markers.find(md->id);
+                    if (it == r.markers.end() || md->finger) continue;
+                    const V3 q = MR::toRig(r.frame, it->second);
+                    pts.push_back({ md->id, q });
+                    lo.x = llmin(lo.x, q.x); lo.z = llmin(lo.z, q.z); hi.x = llmax(hi.x, q.x); hi.z = llmax(hi.z, q.z);
+                }
+                const F32 sc = llmin(140.f / llmax(hi.x - lo.x, 1e-3f), 170.f / llmax(hi.z - lo.z, 1e-3f));
+                for (const auto& pq : pts)
+                {
+                    const bool on = pq.first == sRg.marker;
+                    const S32 px = box.getCenterX() + ll_round((pq.second.x - (lo.x + hi.x) * 0.5f) * sc), py = box.mBottom + 24 + ll_round((pq.second.z - lo.z) * sc);
+                    gGL.color4fv((on ? colorOf(pq.first) : LLColor4(0.7f, 0.75f, 0.8f, 0.7f)).mV);
+                    gl_circle_2d((F32)px, (F32)py, on ? 5.f : 2.5f, 10, true);
+                }
+            }
+            if (d)
+            {
+                text(MR::markerLabel(*d, r.body), box.mLeft + 8, box.mTop - 16, LLColor4::white);
+                text(MR::markerTip(*d, r.body), box.mLeft + 8, box.mBottom - 14, LLColor4(0.8f, 0.85f, 0.9f, 1.f), LLFontGL::LEFT, 300);
+            }
+        }
+        // the gizmo on the selected marker / joint
+        if (!sRg.test && (sRg.tool == RT_MARKER || sRg.tool == RT_JOINT)) { rigGizBuild(*o, r); rigGizDraw(); }
+        // the brush
+        if (r.stage >= 2 && (sRg.tool == RT_PAINT || sRg.tool == RT_ERASE || sRg.tool == RT_SMOOTH) && sRg.over)
+        {
+            gGL.color4f(0.f, 0.f, 0.f, 0.5f);
+            gl_circle_2d((F32)sRg.mx, (F32)sRg.my, sRg.rPx + 1.f, 40, false);
+            gGL.color4fv((sRg.tool == RT_ERASE ? LLColor4(1.f, 0.45f, 0.4f, 1.f) : LLColor4(0.f, 0.83f, 1.f, 1.f)).mV);
+            gl_circle_2d((F32)sRg.mx, (F32)sRg.my, sRg.rPx, 40, false);
+        }
+        // binding
+        if (sRg.job)
+        {
+            const LLRect vr = gViewerWindow->getWorldViewRectScaled();
+            const LLRect bar(vr.getCenterX() - 150, vr.mBottom + 120, vr.getCenterX() + 150, vr.mBottom + 108);
+            gl_rect_2d(bar, LLColor4(0.f, 0.f, 0.f, 0.6f), true);
+            LLRect fill = bar;
+            fill.mRight = bar.mLeft + ll_round(300.f * llclamp(sRg.job->progress.load(), 0.f, 1.f));
+            gl_rect_2d(fill, LLColor4(0.f, 0.83f, 1.f, 0.9f), true);
+            text("Binding...", bar.getCenterX(), bar.mTop + 6, LLColor4::white, LLFontGL::HCENTER);
+        }
+    }
+
+    // ---- export: one rigged object as COLLADA for the uploader (rig space, skin, joint nodes)
+    bool rigModel(const Obj& o, MGRig::Model& out, std::string& err)
+    {
+        if (!o.rig || o.rig->stage < 2) { err = "not_bound"; return false; }
+        const RigObj& r = *o.rig;
+        const MR::Skeleton& sk = rigSkel();
+        out = MGRig::Model();
+        out.format = "meshlab";
+        // the joints: SL's bones the skin needs and their parents, with the rig's places
+        std::set<S32> need;
+        for (const auto& n : r.skin.joints)
+        {
+            S32 b = sk.find(n);
+            while (b >= 0) { need.insert(b); b = sk.bones[(size_t)b].parent; }
+        }
+        std::map<S32, S32> idx;
+        for (S32 b : need)
+        {
+            const MR::Bone& B = sk.bones[(size_t)b];
+            if (B.volume) continue;
+            MGRig::Joint j;
+            j.name = B.name;
+            auto it = r.joints.find(B.name);
+            const V3 w = it != r.joints.end() ? it->second : B.world;
+            j.bind = MGRig::Mat{ 1, 0, 0, w.x, 0, 1, 0, w.y, 0, 0, 1, w.z, 0, 0, 0, 1 };
+            idx[b] = (S32)out.joints.size();
+            out.joints.push_back(j);
+        }
+        for (auto& j : out.joints)
+        {
+            const S32 b = sk.find(j.name);
+            const S32 p = b >= 0 ? sk.bones[(size_t)b].parent : -1;
+            auto it = idx.find(p);
+            j.parent = it != idx.end() ? it->second : -1;
+        }
+        // the mesh: Mesh Lab's export (normals, UVs, slots), each vertex back to its point
+        const MM::Export ex = MM::buildExport(o.mesh, o.smooth, o.angle, sL.uvScale, o.uvMode);
+        std::map<std::array<S32, 3>, S32> pointAt;
+        for (size_t v = 0; v < o.mesh.p.size(); ++v)
+            pointAt[{ { ll_round(o.mesh.p[v].x * 1e5f), ll_round(o.mesh.p[v].y * 1e5f), ll_round(o.mesh.p[v].z * 1e5f) } }] = (S32)v;
+        MGRig::Mesh m;
+        m.name = o.name;
+        m.skinJoints = r.skin.joints;
+        for (const auto& ib : r.skin.invBind) m.skinInvBind.push_back(ib);
+        for (const auto& sub : ex.subs)
+        {
+            const S32 base = (S32)m.vertexCount();
+            const S32 matI = (S32)m.materials.size();
+            const std::string mn = matS(o.mat[llclamp(sub.mat, 0, MM::MAX_MATERIALS - 1)], "name");
+            m.materials.push_back((mn.empty() ? o.name + " face " : o.name + " " + mn + " ") + std::to_string(sub.mat + 1));
+            const size_t nv = sub.pos.size() / 3;
+            for (size_t v = 0; v < nv; ++v)
+            {
+                const V3 lp(sub.pos[v * 3], sub.pos[v * 3 + 1], sub.pos[v * 3 + 2]);
+                const V3 rp = MR::toRig(r.frame, lp);
+                const V3 rn = sub.nrm.size() >= v * 3 + 3 ? MR::dirToRig(r.frame, V3(sub.nrm[v * 3], sub.nrm[v * 3 + 1], sub.nrm[v * 3 + 2])) : V3(0.f, 0.f, 1.f);
+                m.pos.insert(m.pos.end(), { rp.x, rp.y, rp.z });
+                m.nrm.insert(m.nrm.end(), { rn.x, rn.y, rn.z });
+                if (sub.uv.size() >= v * 2 + 2) m.uv.insert(m.uv.end(), { sub.uv[v * 2], sub.uv[v * 2 + 1] });
+                auto pi = pointAt.find({ { ll_round(lp.x * 1e5f), ll_round(lp.y * 1e5f), ll_round(lp.z * 1e5f) } });
+                std::vector<std::pair<int, double>> w;
+                if (pi != pointAt.end() && (size_t)pi->second < r.skin.weights.size()) w = r.skin.weights[(size_t)pi->second];
+                m.weights.push_back(w);
+            }
+            for (size_t t = 0; t + 2 < sub.idx.size(); t += 3)
+            {
+                m.tris.push_back({ { base + (S32)sub.idx[t], base + (S32)sub.idx[t + 1], base + (S32)sub.idx[t + 2] } });
+                m.triMat.push_back(matI);
+            }
+        }
+        if (m.uv.size() != m.vertexCount() * 2) m.uv.clear();
+        out.meshes.push_back(m);
+        return true;
+    }
+
+    std::vector<MR::Issue> rigIssues(const Obj& o)
+    {
+        if (!o.rig || o.rig->stage < 2) return {};
+        std::vector<S32> slot;
+        const std::vector<MR::Tri> T = MR::triangles(o.mesh, &slot);
+        for (S32& s : slot) s = o.mesh.f[(size_t)s].mat;
+        MR::CheckInput ci;
+        ci.skin = &o.rig->skin;
+        ci.sk = &rigSkel();
+        ci.tris = &T;
+        ci.triSlot = &slot;
+        ci.points = o.mesh.p.size();
+        ci.jointPositions = o.rig->keepProportions;
+        ci.animesh = o.rig->animesh;
+        return MR::check(ci);
+    }
+
+    void rigExport(Obj& o, bool upload)
+    {
+        MGRig::Model m;
+        std::string err;
+        if (!rigModel(o, m, err)) { sL.hint = "Bind the object first (Rig: Bind)."; changed(); return; }
+        std::string name = cleanName(o.name);
+        if (name.empty()) name = "rigged";
+        const std::string path = gDirUtilp->add(subDir("export"), name + "_rigged.dae");
+        if (!MGRig::writeDae(m, path, err)) { sL.hint = "The rigged file could not be written (" + err + ")."; changed(); return; }
+        if (!upload) { sL.hint = "Saved " + path + " (rigged COLLADA for the uploader)."; changed(); return; }
+        LLFloaterModelPreview* fmp = (LLFloaterModelPreview*)LLFloaterReg::getInstance("upload_model");
+        if (!fmp) { sL.hint = "The mesh uploader could not be opened."; return; }
+        if (fmp->isModelLoading()) { sL.hint = "The uploader is busy: try again in a moment."; return; }
+        LLFloaterReg::showInstance("upload_model");
+        fmp->loadModel(LLModel::LOD_HIGH, path);
+        sL.hint = o.rig->keepProportions ? "In the uploader, Upload options: tick Include skin weight AND Include joint positions, then Calculate weights and fee."
+                                         : "In the uploader, Upload options: tick Include skin weight, then Calculate weights and fee.";
+        changed();
+    }
+
+    // ---- the state the page and the panels read
+    LLSD rigLLSD()
+    {
+        LLSD s;
+        s["on"] = rigOn();
+        s["tool"] = sRg.tool;
+        s["marker"] = sRg.marker;
+        s["bone"] = sRg.bone;
+        s["sym"] = sRg.sym;
+        s["midpoint"] = sRg.midpoint;
+        s["showWeights"] = sRg.showWeights;
+        s["gizRotate"] = sRg.gizRotate;
+        s["gizChildren"] = sRg.gizChildren;
+        s["selCount"] = (S32)sRg.sel.size();
+        s["step"] = rigStep(activeObj());
+        s["posing"] = sRg.posing;
+        s["showAll"] = sRg.showAll;
+        s["radius"] = sRg.rPx;
+        s["strength"] = sRg.strength;
+        s["test"] = sRg.test;
+        s["anim"] = sRg.animName;
+        s["binding"] = sRg.job != nullptr;
+        s["progress"] = sRg.job ? (F64)sRg.job->progress.load() : 0.0;
+        LLSD an = LLSD::emptyArray();
+        for (const auto& a : rigAnims()) an.append(a.name);
+        s["anims"] = an;
+        s["bodyNext"] = sRg.body;
+        LLSD bodies = LLSD::emptyArray();
+        for (S32 i = 0; i < MR::BODY_COUNT; ++i) bodies.append(LLSD().with("id", MR::bodyDef(i).id).with("name", MR::bodyDef(i).name).with("tip", MR::bodyDef(i).tip));
+        s["bodies"] = bodies;
+        s["map"] = mapLLSD();
+        s["importing"] = importBusy();
+        const Obj* o = activeObj();
+        if (!o || !o->rig) { s["has"] = false; return s; }
+        const RigObj& r = *o->rig;
+        s["has"] = true;
+        s["object"] = o->name;
+        s["stage"] = r.stage;
+        s["sets"] = (S32)r.sets;
+        s["fingers"] = r.fingers;
+        s["faceWeights"] = r.faceWeights;
+        s["keepProportions"] = r.keepProportions;
+        s["fitted"] = r.fitted;
+        s["animesh"] = r.animesh;
+        s["facing"] = r.frame.facing;
+        s["body"] = r.body;
+        s["rigid"] = r.rigid;
+        s["stale"] = r.stalePos;
+        LLSD mk = LLSD::emptyArray();
+        for (const auto* d : rigMarkerList(r))
+        {
+            LLSD e;
+            e["id"] = d->id; e["label"] = MR::markerLabel(*d, r.body); e["tip"] = MR::markerTip(*d, r.body); e["set"] = (S32)d->set; e["finger"] = d->finger;
+            e["placed"] = r.markers.count(d->id) > 0;
+            mk.append(e);
+        }
+        s["markers"] = mk;
+        s["joints"] = (S32)r.joints.size();
+        if (r.stage >= 2)
+        {
+            std::vector<S32> cnt(r.skin.joints.size(), 0);
+            for (const auto& w : r.skin.weights) for (const auto& jw : w) if (jw.first >= 0 && (size_t)jw.first < cnt.size() && jw.second > 0.05) ++cnt[(size_t)jw.first];
+            LLSD bones = LLSD::emptyArray();
+            for (size_t j = 0; j < r.skin.joints.size(); ++j) bones.append(LLSD().with("name", r.skin.joints[j]).with("points", cnt[j]));
+            s["bones"] = bones;
+            // the check, made again only when the rig or the mesh changed
+            static const RigObj* cR = nullptr;
+            static U32 cV = 0;
+            static LLSD cIssues;
+            if (cR != &r || cV != o->ver)
+            {
+                cR = &r;
+                cV = o->ver;
+                cIssues = LLSD::emptyArray();
+                for (const auto& i : rigIssues(*o)) cIssues.append(LLSD().with("id", i.id).with("level", i.level).with("text", i.text).with("fix", i.fix));
+            }
+            s["issues"] = cIssues;
+        }
+        LLSD notes = LLSD::emptyArray();
+        for (const auto& n : r.notes) notes.append(n);
+        s["notes"] = notes;
+        return s;
+    }
+
+    LLSD rigCmd(const LLSD& a)
+    {
+        if (!rigOn()) return fail("rig_off");
+        if (a.has("tool")) { const S32 t = llclamp((S32)a["tool"].asInteger(), 0, RT_COUNT - 1); if (t != sRg.tool) sRg.sel.clear(); sRg.tool = t; sRg.drag = 0; }
+        if (a.has("bone") && !a.has("op")) sRg.sel = { a["bone"].asString() };
+        if (a.has("marker")) sRg.marker = a["marker"].asString();
+        if (a.has("bone")) { sRg.bone = a["bone"].asString(); rigWeightsDirty(); }
+        if (a.has("sym")) sRg.sym = a["sym"].asBoolean();
+        if (a.has("midpoint")) sRg.midpoint = a["midpoint"].asBoolean();
+        if (a.has("showWeights")) sRg.showWeights = a["showWeights"].asBoolean();
+        if (a.has("gizRotate")) sRg.gizRotate = a["gizRotate"].asBoolean();
+        if (a.has("gizChildren")) sRg.gizChildren = a["gizChildren"].asBoolean();
+        if (a.has("showAll")) sRg.showAll = a["showAll"].asBoolean();
+        if (a.has("posing"))
+        {
+            const bool on = a["posing"].asBoolean();
+            Obj* po = rigObj();
+            if (on && (!po || !po->rig || po->rig->stage < 2)) return fail("bind first: Pose bends the mesh by its weights");
+            if (on) { rigTestStop(); sRg.posing = true; sRg.tool = RT_JOINT; ++sRg.poseVer; sL.hint = "Pose: click a bone, turn it with the gizmo's rings; the mesh bends with its weights. Only a preview: the rig is unchanged."; }
+            else rigPoseStop();
+        }
+        if (a["poseReset"].asBoolean()) { sRg.pose.clear(); ++sRg.poseVer; }
+        if (a.has("radius")) sRg.rPx = llclamp((F32)a["radius"].asReal(), 4.f, 400.f);
+        if (a.has("strength")) sRg.strength = llclamp((F32)a["strength"].asReal(), 0.01f, 1.f);
+        if (a.has("step"))
+        {
+            // the top bar's steps (keys 1-5)
+            Obj* so = rigObj();
+            const S32 st = (S32)a["step"].asInteger();
+            const S32 stage = so && so->rig ? so->rig->stage : -1;
+            if (st == 0) return rigCmd(stage < 0 ? LLSD().with("op", "start") : LLSD().with("tool", (S32)RT_MARKER).with("posing", false));
+            if (st == 1) return rigCmd(stage < 1 ? LLSD().with("op", "fit") : LLSD().with("tool", (S32)RT_JOINT).with("posing", false));
+            if (st == 2) return rigCmd(LLSD().with("op", "bind"));
+            if (st == 3) return rigCmd(LLSD().with("op", "test").with("on", !sRg.test));
+            if (st == 4) return rigCmd(LLSD().with("tool", (S32)RT_PAINT).with("posing", false));
+        }
+        if (a.has("bodyNext")) { const S32 b = a["bodyNext"].isString() ? MR::bodyFromId(a["bodyNext"].asString()) : (S32)a["bodyNext"].asInteger(); if (b >= 0) sRg.body = llclamp(b, 0, (S32)MR::BODY_COUNT - 1); }
+        if (a.has("op") && a["op"].asString().compare(0, 4, "map_") == 0)
+        {
+            LLSD mr = mapCmd(a["op"].asString(), a);
+            if (mr.has("ok") && !mr["ok"].asBoolean()) return mr;
+            if (a["op"].asString() == "map_get") return mr;
+            LLSD st = rigLLSD();
+            for (LLSD::map_const_iterator it = mr.beginMap(); it != mr.endMap(); ++it) st[it->first] = it->second;
+            return st;
+        }
+        Obj* o = rigObj();
+        // the rig's own options
+        if (o && o->rig && (a.has("sets") || a.has("fingers") || a.has("faceWeights") || a.has("keepProportions") || a.has("fitted") || a.has("animesh") || a.has("facing") || a.has("rigid")))
+        {
+            pushUndo();
+            RigObj* r = rigEdit(*o);
+            const unsigned was = r->sets;
+            const S32 wasF = r->fingers;
+            if (a.has("sets")) r->sets = (U32)a["sets"].asInteger() & MR::SET_ALL;
+            if (a.has("fingers")) r->fingers = llclamp((S32)a["fingers"].asInteger(), 0, 5);
+            if (a.has("faceWeights")) r->faceWeights = a["faceWeights"].asBoolean();
+            if (a.has("keepProportions")) r->keepProportions = a["keepProportions"].asBoolean();
+            if (a.has("fitted")) r->fitted = a["fitted"].asBoolean();
+            if (a.has("animesh")) r->animesh = a["animesh"].asBoolean();
+            if (a.has("facing")) r->frame.facing = (F32)a["facing"].asReal();
+            if (a.has("rigid")) r->rigid = a["rigid"].asBoolean();
+            if (r->body != MR::BODY_HUMANOID) r->keepProportions = true;   // only a humanoid can take SL's shape
+            // markers a new set needs: a guess for them, the others kept where you put them
+            if (r->sets != was || r->fingers != wasF || a.has("facing"))
+            {
+                MR::Frame f = r->frame;
+                MR::Points g;
+                std::string err;
+                if (MR::guessMarkers(o->mesh, f, r->sets, r->fingers, r->body, g, err))
+                    for (const auto& kv : g) if (!r->markers.count(kv.first) || a.has("facing")) r->markers[kv.first] = kv.second;
+                if (a.has("facing")) r->frame = f;
+            }
+            sL.dirty = true;
+        }
+        LLSD res = LLSD().with("ok", true);
+        if (a.has("op"))
+        {
+            const std::string op = a["op"].asString();
+            if (op == "test")
+            {
+                const bool on = !a.has("on") || a["on"].asBoolean();
+                if (!on) rigTestStop();
+                else if (!o || !o->rig || o->rig->stage < 2) return fail("bind first");
+                else
+                {
+                    rigPoseStop();
+                    sRg.test = true;
+                    if (a.has("anim"))
+                    {
+                        rigAnimStop();
+                        for (const auto& an : rigAnims())
+                            if (LLStringUtil::compareInsensitive(a["anim"].asString(), an.name) == 0)
+                            {
+                                sRg.anim = an.id;
+                                sRg.animName = an.name;
+                                gAgent.sendAnimationRequest(an.id, ANIM_REQUEST_START);
+                            }
+                    }
+                    sL.hint = "Testing on your avatar: pick a motion, look from every side. Esc or T ends the test.";
+                }
+            }
+            else if (!o) return fail("no_object");
+            else if (op == "start" || op == "new") { pushUndo(); rigStart(*o, a); sL.dirty = true; }
+            else if (op == "remove") { pushUndo(); rigTestStop(); o->rig.reset(); sL.hint = "Rig removed."; sL.dirty = true; }
+            else if (!o->rig) return fail("start a rig first (op start)");
+            else if (op == "next_marker")
+            {
+                const auto list = rigMarkerList(*o->rig);
+                if (list.empty()) return fail("no markers");
+                size_t i = 0;
+                for (size_t k = 0; k < list.size(); ++k) if (sRg.marker == list[k]->id) i = (k + 1) % list.size();
+                sRg.marker = list[i]->id;
+                sRg.sel = { sRg.marker };
+                sRg.tool = RT_MARKER;
+                sL.hint = MR::markerLabel(*list[i], o->rig->body) + ": " + MR::markerTip(*list[i], o->rig->body);
+            }
+            else if (op == "guess")
+            {
+                pushUndo();
+                RigObj* r = rigEdit(*o);
+                MR::Points g;
+                std::string err;
+                if (!MR::guessMarkers(o->mesh, r->frame, r->sets, r->fingers, r->body, g, err)) return fail(err);
+                r->markers = g;
+                sL.hint = "Markers guessed again.";
+            }
+            else if (op == "marker")
+            {
+                const MR::MarkerDef* d = MR::markerDef(a["id"].asString());
+                if (!d) return fail("unknown marker " + a["id"].asString());
+                if (!a["pos"].isArray()) return fail("pos: [x, y, z]");
+                pushUndo();
+                RigObj* r = rigEdit(*o);
+                V3 local = a["scene"].asBoolean() ? aiPointLocal(*o, a["pos"]) : llsdV3(a["pos"]);
+                if (a["midpoint"].asBoolean()) { V3 mid; if (MR::midpoint(o->mesh, local, MR::dirFromRig(r->frame, V3(1.f, 0.f, 0.f)), mid)) local = mid; }
+                r->markers[d->id] = local;
+                if ((!a.has("sym") || a["sym"].asBoolean()) && *d->mirror) r->markers[d->mirror] = MR::mirrorPoint(r->frame, local);
+                sRg.marker = d->id;
+            }
+            else if (op == "mirror_markers")
+            {
+                pushUndo();
+                RigObj* r = rigEdit(*o);
+                const bool l2r = !a.has("from") || a["from"].asString() != "right";
+                for (const auto* d : rigMarkerList(*r))
+                {
+                    const std::string id = d->id;
+                    const bool src = id.size() > 2 && id.compare(id.size() - 2, 2, l2r ? "_l" : "_r") == 0;
+                    auto it = r->markers.find(id);
+                    if (src && it != r->markers.end() && *d->mirror) r->markers[d->mirror] = MR::mirrorPoint(r->frame, it->second);
+                }
+            }
+            else if (op == "fit") { pushUndo(); const LLSD f = rigFit(*o); if (f.has("ok") && !f["ok"].asBoolean()) return f; }
+            else if (op == "bind") { const LLSD b = rigBind(*o, a); if (b.has("ok") && !b["ok"].asBoolean()) return b; res["started"] = true; }
+            else if (op == "cancel") { if (sRg.job) sRg.job->cancel = true; }
+            else if (op == "joint")
+            {
+                if (o->rig->stage < 1) return fail("fit first");
+                const std::string b = a["bone"].asString();
+                if (!o->rig->joints.count(b) || !a["pos"].isArray()) return fail("bone: a fitted bone, pos: [x, y, z]");
+                pushUndo();
+                RigObj* r = rigEdit(*o);
+                r->joints[b] = MR::toRig(r->frame, a["scene"].asBoolean() ? aiPointLocal(*o, a["pos"]) : llsdV3(a["pos"]));
+                if (r->stage >= 2) MR::setBinds(r->skin, rigSkel(), r->joints);
+            }
+            else if (o->rig->stage < 2) return fail("bind first");
+            else if (op == "smooth" || op == "fill" || op == "limit" || op == "prune" || op == "mirror" || op == "normalize")
+            {
+                pushUndo();
+                RigObj* r = rigEdit(*o);
+                const std::vector<MR::Tri> T = MR::triangles(o->mesh);
+                std::string h;
+                if (op == "smooth") { MGCreatorWeights::smooth(r->skin, T, llclamp((S32)(a.has("passes") ? a["passes"].asInteger() : 2), 1, 20), a.has("amount") ? llclamp(a["amount"].asReal(), 0.05, 1.0) : 0.5); h = "Weights smoothed."; }
+                else if (op == "fill") { const auto st = MGCreatorWeights::fixUnweighted(r->skin, T); h = std::to_string(st.changed) + " unweighted points filled from their neighbours."; }
+                else if (op == "limit") { const auto st = MGCreatorWeights::limit(r->skin, 4, 0.01); h = std::to_string(st.over4) + " points limited to 4 bones."; }
+                else if (op == "normalize") { MGCreatorWeights::limit(r->skin, 8, 0.0); h = "Weights normalised."; }
+                else if (op == "prune") { const size_t c = MR::prune(r->skin, a.has("threshold") ? llclamp(a["threshold"].asReal(), 0.001, 0.5) : 0.05); h = std::to_string(c) + " points lost their small weights."; }
+                else
+                {
+                    const bool l2r = !a.has("from") || a["from"].asString() != "right";
+                    const size_t c = MR::mirrorWeights(r->skin, rigPoints(*o, *r), l2r);
+                    MR::setBinds(r->skin, rigSkel(), r->joints);
+                    h = std::to_string(c) + (l2r ? " points took the left side's weights." : " points took the right side's weights.");
+                }
+                rigWeightsDirty();
+                sL.hint = h;
+                sL.dirty = true;
+            }
+            else if (op == "copy_from")
+            {
+                // another rigged object of the scene: each point takes the nearest of its surface's weights
+                const S32 si = aiFind(a["object"]);
+                if (si < 0 || !sL.objs[(size_t)si].rig || sL.objs[(size_t)si].rig->stage < 2 || sL.objs[(size_t)si].id == o->id) return fail("object: another bound object");
+                const Obj& src = sL.objs[(size_t)si];
+                pushUndo();
+                RigObj* r = rigEdit(*o);
+                // both in this rig's space: the source's points carried through the scene
+                std::vector<V3> sp;
+                for (const V3& p : src.mesh.p) sp.push_back(MR::toRig(r->frame, toLocal(*o, toAgent(src, p))));
+                MR::Skin s;
+                MR::transfer(sp, MR::triangles(src.mesh), src.rig->skin, rigPoints(*o, *r), s);
+                r->skin = s;
+                MR::setBinds(r->skin, rigSkel(), r->joints);
+                rigWeightsDirty();
+                sL.hint = "Weights copied from " + src.name + ".";
+                sL.dirty = true;
+            }
+            else if (op == "export") rigExport(*o, false);
+            else if (op == "upload") rigExport(*o, true);
+            else if (op == "check") { res["issues"] = rigLLSD()["issues"]; }
+            else if (op == "copy_body" || op == "copy_devkit" || op == "to_fitted" || op == "from_fitted" || op == "hands_classic" || op == "hands_bento" || op == "face_off" || op == "to_sl_shape" ||
+                     op == "export_gltf" || op == "try_on")
+            {
+                const LLSD x = rigExtra(op, *o, a);
+                if (x.has("ok") && !x["ok"].asBoolean()) return x;
+                if (x.has("path")) res["path"] = x["path"];
+            }
+            else return fail("op: start remove guess marker mirror_markers fit bind cancel joint test smooth fill limit prune mirror normalize copy_from export upload check copy_body copy_devkit to_fitted from_fitted hands_classic face_off to_sl_shape export_gltf try_on map_*");
+        }
+        sSaveUI = true;
+        changed();
+        LLSD r = rigLLSD();
+        for (LLSD::map_const_iterator it = res.beginMap(); it != res.endMap(); ++it) r[it->first] = it->second;
+        return r;
+    }
+
+    // ---- projects: the rig as one line of text ("x rig ...")
+    std::string rigToText(const RigObj& r)
+    {
+        std::ostringstream s;
+        s.precision(6);
+        s << "v2 " << r.body << " " << (r.rigid ? 1 : 0) << " " << r.sets << " " << r.fingers << " " << (r.faceWeights ? 1 : 0) << " " << (r.keepProportions ? 1 : 0) << " " << (r.fitted ? 1 : 0) << " "
+          << (r.animesh ? 1 : 0) << " " << r.stage << " " << r.frame.facing << " " << r.frame.origin.x << " " << r.frame.origin.y << " " << r.frame.origin.z;
+        s << " M " << r.markers.size();
+        for (const auto& kv : r.markers) s << " " << kv.first << " " << kv.second.x << " " << kv.second.y << " " << kv.second.z;
+        s << " J " << r.joints.size();
+        for (const auto& kv : r.joints) s << " " << kv.first << " " << kv.second.x << " " << kv.second.y << " " << kv.second.z;
+        s << " B " << r.skin.joints.size();
+        for (const auto& n : r.skin.joints) s << " " << n;
+        s << " W " << r.skin.weights.size();
+        for (const auto& w : r.skin.weights)
+        {
+            s << " " << w.size();
+            for (const auto& jw : w) s << " " << jw.first << " " << jw.second;
+        }
+        return s.str();
+    }
+    std::shared_ptr<RigObj> rigFromText(const std::string& t, const Obj& o)
+    {
+        std::istringstream s(t);
+        std::string ver, tag;
+        auto r = std::make_shared<RigObj>();
+        S32 fw = 0, kp = 1, ft = 0, am = 0;
+        s >> ver;
+        if (ver != "v1" && ver != "v2") return nullptr;
+        if (ver == "v2") { S32 rgd = 0; s >> r->body >> rgd; r->body = llclamp(r->body, 0, (S32)MR::BODY_COUNT - 1); r->rigid = rgd != 0; }
+        s >> r->sets >> r->fingers >> fw >> kp >> ft >> am >> r->stage >> r->frame.facing >> r->frame.origin.x >> r->frame.origin.y >> r->frame.origin.z;
+        r->faceWeights = fw != 0; r->keepProportions = kp != 0; r->fitted = ft != 0; r->animesh = am != 0;
+        size_t n = 0;
+        s >> tag >> n;
+        for (size_t i = 0; i < n && s; ++i) { std::string k; V3 p; s >> k >> p.x >> p.y >> p.z; r->markers[k] = p; }
+        s >> tag >> n;
+        for (size_t i = 0; i < n && s; ++i) { std::string k; V3 p; s >> k >> p.x >> p.y >> p.z; r->joints[k] = p; }
+        s >> tag >> n;
+        for (size_t i = 0; i < n && s; ++i) { std::string k; s >> k; r->skin.joints.push_back(k); }
+        s >> tag >> n;
+        r->skin.weights.resize(n);
+        for (size_t v = 0; v < n && s; ++v)
+        {
+            size_t c = 0;
+            s >> c;
+            for (size_t k = 0; k < c && s; ++k) { int j = 0; double w = 0.0; s >> j >> w; r->skin.weights[v].push_back({ j, w }); }
+        }
+        if (!s && r->stage >= 2) return nullptr;
+        MR::setBinds(r->skin, rigSkel(), r->joints);
+        r->topo = topoSig(o.mesh);
+        r->bindPos = rigPoints(o, *r);
+        r->bindTris = MR::triangles(o.mesh);
+        r->ver = o.ver;
+        if (r->skin.weights.size() != o.mesh.p.size() && r->stage >= 2) r->stage = 1;
+        return r;
+    }
+
+
+    void rigLeave() { rigTestStop(); rigPoseStop(); sRg.drag = 0; sRg.stroke.reset(); }
+    S32 rigStep(const Obj* o)
+    {
+        if (!o || !o->rig) return 0;
+        const RigObj& r = *o->rig;
+        if (r.stage == 0) return sRg.tool == RT_JOINT ? 1 : 0;
+        if (r.stage == 1) return sRg.tool == RT_MARKER ? 0 : (sRg.tool == RT_JOINT ? 1 : 2);
+        if (sRg.test) return 3;
+        if (sRg.tool >= RT_PAINT) return 4;
+        if (sRg.tool == RT_MARKER) return 0;
+        return sRg.posing ? 3 : 1;
+    }
+    std::vector<std::string> rigAnimList() { std::vector<std::string> v; for (const auto& a : rigAnims()) v.push_back(a.name); return v; }
+    std::string rigCrumb()
+    {
+        const Obj* o = activeObj();
+        if (!o) return "  >  no object";
+        if (!o->rig) return "  >  " + o->name + "  >  not rigged";
+        static const char* st[3] = { "markers", "skeleton fitted", "bound" };
+        std::string c = "  >  " + o->name + "  >  " + st[llclamp(o->rig->stage, 0, 2)];
+        if (sRg.test) c += "  >  testing" + (sRg.animName.empty() ? std::string() : ": " + sRg.animName);
+        else if (o->rig->stage >= 2 && !sRg.bone.empty()) c += "  >  " + sRg.bone;
+        return c;
+    }
+    std::string rigHint()
+    {
+        if (importBusy()) return "Importing...";
+        if (mapOn()) return "Map the file's bones (cyan: mapped, orange: not yet): click a joint, set its Second Life bone on MG Phone or in the panel. Then Apply; or rig it with markers.";
+        const Obj* o = activeObj();
+        if (!o) return "Click the character to rig (or Model: add or import it first).";
+        if (!o->rig) return std::string("1 Start (") + MR::bodyDef(sRg.body).name + "): markers on the joints from a first guess. It should face the front view (Numpad 1).";
+        if (sRg.job) return "Binding: weights from the nearest bones over the surface...";
+        if (o->rig->stage == 0) return "Drag each marker onto its joint (N: the next one), front view (Numpad 1) then side (Numpad 3); the box shows where it goes. Then 2 Fit.";
+        if (o->rig->stage == 1) return "Skeleton fitted: J, then click a bone (Shift: several) and drag its ball or the gizmo (R turns, C takes the bones below). 3 Bind gives the weights.";
+        if (sRg.test) return "Testing on your avatar: right-click picks a motion. Look from every side; Esc ends the test.";
+        return "B paint  E erase  S smooth the weight of the bone shown (Ctrl+click picks one)  [ ] size  W weights  T test on your avatar";
+    }
+
+    // Claude: the Rig workspace (positions in scene axes)
+    LLSD aiRig(const LLSD& a, LLSD& notes)
+    {
+        if (!rigOn()) return fail("unknown do: rig");
+        if (a.has("object") && !a["object"].asString().empty())
+        {
+            const S32 i = aiFind(a["object"]);
+            if (i < 0) return fail("no object named " + a["object"].asString());
+            selectObjectsNone();
+            sL.objs[static_cast<size_t>(i)].sel = true;
+            sL.active = i;
+        }
+        setWorkspace(WS_RIG);
+        LLSD q = a;
+        q.erase("do");
+        q.erase("object");
+        q["scene"] = true;
+        if (q["op"].asString() == "upload") return fail("you cannot upload: export, then tell the resident to press Upload in the Rig workspace");
+        if (q["op"].asString() == "copy_devkit") return fail("a devkit needs a file dialog: ask the resident to press From a devkit in the Rig workspace");
+        if (a["sets"].isArray())
+        {
+            static const std::map<std::string, unsigned> SN = { { "hands", MR::SET_HANDS }, { "face", MR::SET_FACE }, { "tail", MR::SET_TAIL }, { "wings", MR::SET_WINGS },
+                                                                 { "hind_legs", MR::SET_HIND }, { "hind", MR::SET_HIND }, { "groin", MR::SET_GROIN } };
+            unsigned sets = 0;
+            for (const LLSD& e : llsd::inArray(a["sets"])) { auto it = SN.find(e.asString()); if (it == SN.end()) return fail("sets: hands face tail wings hind_legs groin"); sets |= it->second; }
+            q["sets"] = (S32)sets;
+        }
+        LLSD r = rigCmd(q);
+        if (r.has("ok") && !r["ok"].asBoolean()) return r;
+        const Obj* o = activeObj();
+        if (o && o->rig)
+        {
+            const LLVector3 a0 = aiAnchorAgent();
+            LLSD mk = LLSD::emptyMap();
+            for (const auto& kv : o->rig->markers) mk[kv.first] = aiV3(toAgent(*o, kv.second) - a0);
+            r["marker_pos"] = mk;
+        }
+        r.erase("anims");
+        if (notes.size()) r["notes"] = notes;
+        return r;
+    }
+
+
+    // ------------------------------------------------------------------ import: FBX, glTF / GLB / VRM, DAE (OBJ keeps its own reader)
+    // The file is read on a worker thread and its meshes come in as they stand (so you see them).
+    // When it has a skeleton and Rig is on, Mesh Lab asks how to rig it: bone mapping (the file's
+    // bones renamed to Second Life's, Bento Buddy style: a known rig is mapped for you, the rest
+    // guessed from the bone names, every bone yours to change), joint markers (AccuRIG style), or
+    // a still mesh.
+    struct ImportJob
+    {
+        std::string path;
+        bool rigAllowed = false;
+        std::mutex lock;
+        bool done = false;
+        MGRig::Model model;
+        std::string rigKind;          // "": still meshes; else the map used (converted, SL-rigged)
+        bool askMap = false;          // a skeleton to map: the meshes come in still, the map waits
+        MGRig::Detection detection;
+        F32 slShare = 0.f;
+        std::vector<std::string> notes;
+        std::string error;
+        S32 body = MR::BODY_HUMANOID;
+        std::vector<U32> replaceIds;  // a mapping applied: these still objects give way to the rigged ones
+    };
+    std::shared_ptr<ImportJob> sImport;
+
+    struct RigMap
+    {
+        bool on = false;
+        U32 ver = 0;
+        std::string file, preset, detected, sel;
+        MGRig::Model src;             // the file as read (bind pose)
+        F64 zmin = 0.0;
+        LLVector3d at;                // where it stands (the 3D cursor when it came in)
+        std::vector<std::string> bones;            // the file's bones (plain names), file order
+        std::set<std::string> weighted;
+        std::map<std::string, std::string> map;    // file bone -> SL bone ("" = its weight goes to its parent)
+        std::vector<U32> objIds;      // the still objects shown meanwhile
+        S32 body = MR::BODY_HUMANOID;
+        bool tpose = true;            // humanoids: arms and legs turned to SL's T-pose
+        F32 slShare = 0.f;
+    };
+    RigMap sMap;
+    bool mapOn() { return sMap.on; }
+    void rigDropPending()
+    {
+        rigLeave();
+        if (sRg.job) { sRg.job->cancel = true; sRg.job.reset(); }
+        sImport.reset();   // its thread finishes on its own; nothing waits for it
+        sMap = RigMap();
+        sRg.sel.clear();
+    }
+    bool importBusy() { return sImport != nullptr; }
+
+    std::string rigUserMapsPath();
+    std::vector<MGRig::BoneMap>& rigMapsStore() { static std::vector<MGRig::BoneMap> maps; return maps; }
+    bool& rigMapsLoaded() { static bool b = false; return b; }
+    // the maps: yours first (saved from a mapping), then Bento Buddy's and Mixamo
+    const std::vector<MGRig::BoneMap>& rigMaps()
+    {
+        if (!rigMapsLoaded())
+        {
+            rigMapsLoaded() = true;
+            std::vector<MGRig::BoneMap>& maps = rigMapsStore();
+            maps.clear();
+            MGRig::loadMaps(rigUserMapsPath(), maps);
+            std::vector<MGRig::BoneMap> ship;
+            MGRig::loadMaps(gDirUtilp->getExpandedFilename(LL_PATH_APP_SETTINGS, "mgrigmaps.txt"), ship);
+            maps.insert(maps.end(), ship.begin(), ship.end());
+        }
+        return rigMapsStore();
+    }
+
+    bool importIsModel(const std::string& path)
+    {
+        std::string e = gDirUtilp->getExtension(path);
+        LLStringUtil::toLower(e);
+        return e == "fbx" || e == "gltf" || e == "glb" || e == "vrm" || e == "dae";
+    }
+
+    // the share of the weighted bones that are Second Life's own
+    F32 importSlShare(const MGRig::Model& m, const MR::Skeleton& sk)
+    {
+        std::set<std::string> names;
+        for (const auto& mesh : m.meshes)
+        {
+            if (!mesh.rigged) continue;
+            if (!mesh.skinJoints.empty()) names.insert(mesh.skinJoints.begin(), mesh.skinJoints.end());
+        }
+        for (const auto& j : m.joints) if (j.weighted) names.insert(j.name);
+        size_t sl = 0;
+        for (const auto& n : names) if (sk.find(MGRig::plainName(n)) >= 0) ++sl;
+        return names.empty() ? 0.f : (F32)sl / (F32)names.size();
+    }
+
+    // an animal's bones? (front / back legs, paws, hooves, hind limbs)
+    bool importLooksLikeAnimal(const MGRig::Model& m)
+    {
+        for (const auto& j : m.joints)
+        {
+            std::string n = MGRig::plainName(j.name);
+            LLStringUtil::toLower(n);
+            if (n.find("paw") != std::string::npos || n.find("hoof") != std::string::npos || n.find("hind") != std::string::npos ||
+                (n.find("leg") != std::string::npos && (n.find("front") != std::string::npos || n.find("back") != std::string::npos || n.find("rear") != std::string::npos)))
+                return true;
+        }
+        return false;
+    }
+
+    void importStart(const std::string& path)
+    {
+        if (sImport) { sL.hint = "An import is still running."; changed(); return; }
+        auto job = std::make_shared<ImportJob>();
+        job->path = path;
+        job->rigAllowed = rigOn();
+        sImport = job;
+        sL.hint = "Reading " + gDirUtilp->getBaseFileName(path, false) + "...";
+        changed();
+        const MR::Skeleton* sk = &rigSkel();
+        rigMaps();
+        const std::vector<MGRig::BoneMap>* maps = &rigMaps();
+        std::thread([job, sk, maps]()
+        {
+            auto finish = [&](const std::string& err) { std::lock_guard<std::mutex> g(job->lock); job->error = err; job->done = true; };
+            MGRig::Model in;
+            if (!MGRig::readModel(job->path, in, true)) { finish(in.error.empty() ? std::string("read") : in.error); return; }
+            job->notes = in.notes;
+            bool anyRigged = false;
+            for (const auto& m : in.meshes) anyRigged = anyRigged || (m.rigged && !m.weights.empty());
+            if (anyRigged && job->rigAllowed)
+            {
+                job->askMap = true;
+                job->slShare = importSlShare(in, *sk);
+                job->detection = MGRig::detect(in, *maps);
+                job->body = importLooksLikeAnimal(in) ? MR::BODY_QUADRUPED : MR::BODY_HUMANOID;
+            }
+            else if (anyRigged) job->notes.push_back("The file is rigged: with Rig on, Mesh Lab can keep its skeleton.");
+            job->model = std::move(in);
+            finish(std::string());
+        }).detach();
+    }
+
+    // the mapping's first suggestion: Second Life's own names, the recognised rig's map, or the names guessed
+    void mapSuggest(const std::string& how)
+    {
+        const MR::Skeleton& sk = rigSkel();
+        sMap.map.clear();
+        if (how == "sl")
+        {
+            for (const auto& b : sMap.bones) if (sk.find(b) >= 0) sMap.map[b] = b;
+            sMap.preset = "Second Life (as it is)";
+        }
+        else if (how == "guess")
+        {
+            std::set<std::string> taken;
+            for (const auto& b : sMap.bones)
+            {
+                const std::string g = MR::guessBone(b);
+                if (!g.empty() && sk.find(g) >= 0 && !taken.count(g)) { sMap.map[b] = g; taken.insert(g); }
+            }
+            sMap.preset = "Guessed from the names";
+        }
+        else
+        {
+            for (const auto& m : rigMaps())
+            {
+                if (m.name != how) continue;
+                for (const auto& kv : m.rename) sMap.map[kv.first] = kv.second;
+                sMap.preset = m.name;
+            }
+        }
+        ++sMap.ver;
+    }
+
+    // still objects from a read model (rig space = SL's frame, the ground at 0), turned to face Mesh Lab's front view
+    S32 importStill(const MGRig::Model& m, const std::string& file, F64 zmin, bool keepOrigin, std::vector<U32>* ids, bool& merged)
+    {
+        F64 big = 0.0;
+        F64 lo[3] = { 1e30, 1e30, 1e30 }, hi[3] = { -1e30, -1e30, -1e30 };
+        for (const auto& mesh : m.meshes)
+            for (size_t v = 0; v < mesh.vertexCount(); ++v)
+                for (int k = 0; k < 3; ++k) { lo[k] = llmin(lo[k], mesh.pos[v * 3 + k]); hi[k] = llmax(hi[k], mesh.pos[v * 3 + k]); }
+        for (int k = 0; k < 3; ++k) big = llmax(big, hi[k] - lo[k]);
+        const F32 scale = !keepOrigin && big > 200.0 ? 0.01f : 1.f;   // centimetres
+        const V3 ctr = keepOrigin ? V3() : V3((F32)((lo[0] + hi[0]) * 0.5), (F32)((lo[1] + hi[1]) * 0.5), 0.f);
+        S32 made = 0;
+        for (const auto& mesh : m.meshes)
+        {
+            if (mesh.tris.empty()) continue;
+            Mesh out;
+            std::map<std::array<S32, 3>, S32> at;
+            std::vector<S32> pointOf(mesh.vertexCount(), -1);
+            for (size_t v = 0; v < mesh.vertexCount(); ++v)
+            {
+                const V3 p((F32)mesh.pos[v * 3], (F32)mesh.pos[v * 3 + 1], (F32)(mesh.pos[v * 3 + 2] - zmin));
+                const std::array<S32, 3> k = { { ll_round(p.x * 1e5f), ll_round(p.y * 1e5f), ll_round(p.z * 1e5f) } };
+                auto it = at.find(k);
+                if (it == at.end()) it = at.emplace(k, out.addVert(MR::fromRig(MR::Frame(), (p - ctr) * scale))).first;
+                pointOf[v] = it->second;
+            }
+            const bool uv = mesh.uv.size() == mesh.vertexCount() * 2;
+            for (size_t t = 0; t < mesh.tris.size(); ++t)
+            {
+                const auto& tr = mesh.tris[t];
+                if (tr[0] < 0 || tr[1] < 0 || tr[2] < 0 || (size_t)tr[0] >= pointOf.size() || (size_t)tr[1] >= pointOf.size() || (size_t)tr[2] >= pointOf.size()) continue;
+                const S32 a = pointOf[(size_t)tr[0]], b = pointOf[(size_t)tr[1]], c = pointOf[(size_t)tr[2]];
+                if (a == b || b == c || a == c) continue;
+                S32 slot = t < mesh.triMat.size() ? mesh.triMat[t] : 0;
+                if (slot >= MM::MAX_MATERIALS) { slot = MM::MAX_MATERIALS - 1; merged = true; }
+                const S32 fi = out.addFace({ a, b, c }, llmax(0, slot));
+                if (uv)
+                {
+                    MM::Face& F = out.f[(size_t)fi];
+                    F.uv.clear();
+                    for (int k = 0; k < 3; ++k) { F.uv.push_back((F32)mesh.uv[(size_t)tr[(size_t)k] * 2]); F.uv.push_back((F32)mesh.uv[(size_t)tr[(size_t)k] * 2 + 1]); }
+                }
+            }
+            if (out.f.empty()) continue;
+            Obj o;
+            o.id = ++sL.idCounter;
+            o.name = uniqueName(mesh.name.empty() ? (file.empty() ? std::string("Imported") : file) : mesh.name);
+            o.smooth = true;
+            o.angle = 40.f;
+            if (uv) o.uvMode = MM::UV_UNWRAP;
+            for (size_t k = 0; k < mesh.materials.size() && k < (size_t)MM::MAX_MATERIALS; ++k)
+                if (!mesh.materials[k].empty()) o.mat[k]["name"] = mesh.materials[k].substr(0, 40);
+            if (keepOrigin) { o.mesh = out; o.pos = sL.cursor; }
+            else
+            {
+                // centred on its own middle, standing on the cursor where it stood in the file
+                V3 plo, phi;
+                out.bounds(plo, phi);
+                const V3 pc((plo.x + phi.x) * 0.5f, (plo.y + phi.y) * 0.5f, plo.z);
+                for (V3& p : out.p) p = p - pc;
+                o.mesh = out;
+                o.pos = sL.cursor + LLVector3d(pc.x, pc.y, pc.z);
+            }
+            o.sel = true;
+            sL.objs.push_back(o);
+            touch(sL.objs.back());
+            sL.active = isz(sL.objs.size()) - 1;
+            if (ids) ids->push_back(o.id);
+            ++made;
+        }
+        return made;
+    }
+
+    // rigged objects from a converted model (SL bones, joints as translations, the ground at 0)
+    S32 importRigged(const MGRig::Model& m, const std::string& file, const std::string& how, S32 body, bool& merged)
+    {
+        const MR::Skeleton& sk = rigSkel();
+        F64 zmin = 1e30;
+        for (const auto& mesh : m.meshes) for (size_t v = 0; v < mesh.vertexCount(); ++v) zmin = llmin(zmin, mesh.pos[v * 3 + 2]);
+        if (zmin > 1e29) zmin = 0.0;
+        MR::Points joints;
+        for (const auto& j : m.joints)
+        {
+            const std::string n = MGRig::plainName(j.name);
+            const S32 b = sk.find(n);
+            if (b >= 0 && !sk.bones[(size_t)b].volume) joints[n] = V3((F32)j.bind[3], (F32)j.bind[7], (F32)(j.bind[11] - zmin));
+        }
+        // bones the skin skips: at Second Life's offsets from their parent
+        for (size_t i = 0; i < sk.bones.size(); ++i)
+        {
+            const MR::Bone& B = sk.bones[i];
+            if (B.volume || joints.count(B.name) || B.parent < 0) continue;
+            auto pj = joints.find(sk.bones[(size_t)B.parent].name);
+            if (pj != joints.end()) joints[B.name] = pj->second + B.local;
+        }
+        S32 made = 0;
+        for (const auto& mesh : m.meshes)
+        {
+            const bool rg = mesh.rigged && !mesh.weights.empty();
+            MGRig::Model one;
+            one.joints = m.joints;
+            one.meshes.push_back(mesh);
+            std::vector<U32> ids;
+            if (!rg) { made += importStill(one, file, zmin, true, nullptr, merged); continue; }
+            if (!importStill(one, file, zmin, true, &ids, merged) || ids.empty()) continue;
+            Obj* o = nullptr;
+            for (auto& x : sL.objs) if (x.id == ids[0]) o = &x;
+            if (!o) continue;
+            // each point's weights: its first vertex's, on SL's bones
+            std::map<std::array<S32, 3>, S32> pointAt;
+            for (size_t p = 0; p < o->mesh.p.size(); ++p)
+            {
+                const V3 rp = MR::toRig(MR::Frame(), o->mesh.p[p]);
+                pointAt[{ { ll_round(rp.x * 1e5f), ll_round(rp.y * 1e5f), ll_round(rp.z * 1e5f) } }] = (S32)p;
+            }
+            auto r = std::make_shared<RigObj>();
+            r->body = body;
+            r->stage = 2;
+            r->keepProportions = true;
+            r->rigid = MR::bodyDef(body).rigid;
+            r->joints = joints;
+            r->skin.weights.assign(o->mesh.p.size(), MGCreatorWeights::VertexWeights());
+            std::vector<char> filled(o->mesh.p.size(), 0);
+            std::map<std::string, S32> jidx;
+            unsigned sets = 0;
+            S32 fingers = 0;
+            for (size_t v = 0; v < mesh.vertexCount() && v < mesh.weights.size(); ++v)
+            {
+                const std::array<S32, 3> k = { { ll_round((F32)mesh.pos[v * 3] * 1e5f), ll_round((F32)mesh.pos[v * 3 + 1] * 1e5f), ll_round((F32)(mesh.pos[v * 3 + 2] - zmin) * 1e5f) } };
+                auto pi = pointAt.find(k);
+                if (pi == pointAt.end() || filled[(size_t)pi->second]) continue;
+                filled[(size_t)pi->second] = 1;
+                for (const auto& jw : mesh.weights[v])
+                {
+                    std::string n;
+                    if (!mesh.skinJoints.empty()) { if (jw.first >= 0 && (size_t)jw.first < mesh.skinJoints.size()) n = mesh.skinJoints[(size_t)jw.first]; }
+                    else if (jw.first >= 0 && (size_t)jw.first < m.joints.size()) n = m.joints[(size_t)jw.first].name;
+                    n = MGRig::plainName(n);
+                    const S32 b = sk.find(n);
+                    if (b < 0 || jw.second <= 0.0) continue;
+                    auto it = jidx.find(n);
+                    if (it == jidx.end()) { it = jidx.emplace(n, (S32)r->skin.joints.size()).first; r->skin.joints.push_back(n); }
+                    r->skin.weights[(size_t)pi->second].push_back({ it->second, jw.second });
+                    sets |= MR::setOf(sk.bones[(size_t)b]);
+                    fingers = llmax(fingers, MR::fingerOf(n));
+                    if (sk.bones[(size_t)b].volume) r->fitted = true;
+                }
+            }
+            r->sets = sets;
+            r->fingers = fingers;
+            r->faceWeights = (sets & MR::SET_FACE) != 0;
+            MR::setBinds(r->skin, sk, r->joints);
+            MGCreatorWeights::limit(r->skin, 4, 0.001);
+            for (const auto& d : MR::markerDefs())
+            {
+                if (!MR::markerUsed(d, r->sets, r->fingers, r->body)) continue;
+                auto j = r->joints.find(d.bone);
+                if (j == r->joints.end()) continue;
+                const S32 b = sk.find(d.bone);
+                r->markers[d.id] = MR::fromRig(r->frame, j->second + (d.atEnd && b >= 0 ? sk.bones[(size_t)b].end : V3()));
+            }
+            r->notes.push_back("Rigged with " + how + " (joint positions kept).");
+            r->topo = topoSig(o->mesh);
+            r->bindPos = rigPoints(*o, *r);
+            r->bindTris = MR::triangles(o->mesh);
+            r->ver = o->ver;
+            o->rig = r;
+            ++made;
+        }
+        return made;
+    }
+
+    void importDone(S32 made, S32 rigged, const std::string& file, const std::vector<std::string>& notes, bool merged, size_t tris, const std::string& rigKind)
+    {
+        if (!made) { push(LLSD().with("type", "mlab_imported").with("ok", false).with("error", "nothing")); changed(); return; }
+        std::string h = std::to_string(made) + (made == 1 ? " object" : " objects") + " from " + file + ".";
+        if (rigged) h += " Rigged: Test shows it on your avatar.";
+        if (merged) h += " More than 8 materials: the rest went to face 8.";
+        for (const auto& n : notes) h += " " + n;
+        sL.hint = h;
+        size_t sceneTris = 0;
+        for (const Obj& x : sL.objs) sceneTris += x.mesh.numTris();
+        const bool heavy = sceneTris > HEAVY_TRIS;
+        if (heavy) autosaveNow();
+        LLSD ns = LLSD::emptyArray();
+        for (const auto& n : notes) ns.append(n);
+        push(LLSD().with("type", "mlab_imported").with("ok", true).with("count", made).with("rigged", rigged).with("rig", rigKind)
+                 .with("heavy", heavy).with("tris", (S32)tris).with("notes", ns).with("merged", merged));
+        changed();
+    }
+
+    void importPoll()
+    {
+        std::shared_ptr<ImportJob> job = sImport;
+        if (!job) return;
+        {
+            std::lock_guard<std::mutex> g(job->lock);
+            if (!job->done) return;
+        }
+        sImport.reset();
+        const std::string file = gDirUtilp->getBaseFileName(job->path, false);
+        if (!job->error.empty())
+        {
+            static const std::map<std::string, std::string> E = { { "read", "the file could not be read" }, { "convert", "the mapping could not be applied" },
+                                                                  { "nothing", "nothing to import" } };
+            auto it = E.find(job->error);
+            sL.hint = "Import failed: " + (it != E.end() ? it->second : job->error) + ".";
+            push(LLSD().with("type", "mlab_imported").with("ok", false).with("error", job->error));
+            changed();
+            return;
+        }
+        size_t tris = 0;
+        for (const auto& mesh : job->model.meshes) tris += mesh.tris.size();
+        if (tris > IMPORT_MAX_TRIS)
+        {
+            push(LLSD().with("type", "mlab_imported").with("ok", false).with("error", "too_heavy").with("tris", (S32)tris).with("max", (S32)IMPORT_MAX_TRIS));
+            return;
+        }
+        bool merged = false;
+        if (!job->rigKind.empty())
+        {
+            // a mapping applied: the still objects shown while mapping give way to the rigged ones (one undo step)
+            pushUndo();
+            if (!job->replaceIds.empty())
+            {
+                std::vector<Obj> keep;
+                for (auto& x : sL.objs) if (std::find(job->replaceIds.begin(), job->replaceIds.end(), x.id) == job->replaceIds.end()) keep.push_back(x);
+                sL.objs.swap(keep);
+                sL.active = sL.objs.empty() ? -1 : 0;
+            }
+            for (auto& x : sL.objs) x.sel = false;
+            S32 rigged = 0;
+            const size_t before = sL.objs.size();
+            const S32 made = importRigged(job->model, file, job->rigKind, job->body, merged);
+            for (size_t i = before; i < sL.objs.size(); ++i) if (sL.objs[i].rig) ++rigged;
+            sRg.bone.clear();
+            setWorkspace(WS_RIG);
+            importDone(made, rigged, file, job->notes, merged, tris, job->rigKind);
+            return;
+        }
+        // the meshes as they stand
+        F64 zmin = 1e30;
+        for (const auto& mesh : job->model.meshes) for (size_t v = 0; v < mesh.vertexCount(); ++v) zmin = llmin(zmin, mesh.pos[v * 3 + 2]);
+        if (zmin > 1e29) zmin = 0.0;
+        pushUndo();
+        if (sL.edit) sL.edit = false;
+        for (auto& x : sL.objs) x.sel = false;
+        std::vector<U32> ids;
+        const S32 made = importStill(job->model, file, job->askMap ? zmin : zmin, job->askMap, &ids, merged);
+        if (job->askMap && made > 0)
+        {
+            // the skeleton waits for your choice: mapping, markers or still
+            sMap = RigMap();
+            sMap.on = true;
+            sMap.file = file;
+            sMap.src = std::move(job->model);
+            sMap.zmin = zmin;
+            sMap.at = sL.cursor;
+            sMap.objIds = ids;
+            sMap.body = job->body;
+            sMap.tpose = job->body == MR::BODY_HUMANOID;
+            sMap.slShare = job->slShare;
+            sMap.detected = job->detection.map >= 0 ? job->detection.name : std::string();
+            std::set<std::string> seen;
+            for (const auto& j : sMap.src.joints)
+            {
+                const std::string n = MGRig::plainName(j.name);
+                if (seen.insert(n).second) sMap.bones.push_back(n);
+                if (j.weighted) sMap.weighted.insert(n);
+            }
+            for (const auto& mesh : sMap.src.meshes)
+                for (const auto& n : mesh.skinJoints) { const std::string p = MGRig::plainName(n); sMap.weighted.insert(p); if (seen.insert(p).second) sMap.bones.push_back(p); }
+            mapSuggest(sMap.slShare >= 0.8f ? std::string("sl") : (!sMap.detected.empty() ? sMap.detected : std::string("guess")));
+            sMap.sel = sMap.bones.empty() ? std::string() : sMap.bones[0];
+            setWorkspace(WS_RIG);
+            sL.hint = file + " has a skeleton (" + std::to_string(sMap.bones.size()) + " bones" + (sMap.detected.empty() ? std::string(")") : ", recognised as " + sMap.detected + ")") +
+                      ": map its bones to Second Life's, or rig it with joint markers.";
+            push(LLSD().with("type", "mlab_import_map").with("file", file).with("bones", (S32)sMap.bones.size()).with("detected", sMap.detected));
+            changed();
+            return;
+        }
+        importDone(made, 0, file, job->notes, merged, tris, std::string());
+    }
+
+    // the choice for a file with a skeleton
+    LLSD mapCmd(const std::string& op, const LLSD& a)
+    {
+        if (!sMap.on) return fail("no file to map (import one with a skeleton)");
+        const MR::Skeleton& sk = rigSkel();
+        if (op == "map_get")
+        {
+            LLSD r = LLSD().with("ok", true).with("file", sMap.file).with("preset", sMap.preset).with("detected", sMap.detected).with("sel", sMap.sel).with("ver", (S32)sMap.ver);
+            LLSD bones = LLSD::emptyArray();
+            for (const auto& b : sMap.bones)
+            {
+                auto it = sMap.map.find(b);
+                bones.append(LLSD().with("name", b).with("sl", it != sMap.map.end() ? it->second : std::string()).with("weighted", sMap.weighted.count(b) > 0));
+            }
+            r["bones"] = bones;
+            LLSD presets = LLSD::emptyArray();
+            presets.append("sl");
+            presets.append("guess");
+            for (const auto& m : rigMaps()) presets.append(m.name);
+            r["presets"] = presets;
+            LLSD sl = LLSD::emptyArray();
+            for (const auto& B : sk.bones) sl.append(LLSD().with("name", B.name).with("group", B.volume ? std::string("Collision volumes") : B.group));
+            r["slBones"] = sl;
+            return r;
+        }
+        if (op == "map_sel") { sMap.sel = a["bone"].asString(); ++sMap.ver; changed(); return LLSD().with("ok", true); }
+        if (op == "map_preset") { mapSuggest(a["name"].asString()); changed(); return LLSD().with("ok", true).with("preset", sMap.preset); }
+        if (op == "map_set")
+        {
+            const std::string b = a["bone"].asString(), t = a["sl"].asString();
+            if (std::find(sMap.bones.begin(), sMap.bones.end(), b) == sMap.bones.end()) return fail("bone: one of the file's bones");
+            if (!t.empty() && sk.find(t) < 0) return fail("sl: a Second Life bone");
+            // one file bone per SL bone: the one that had it lets go
+            if (!t.empty()) for (auto& kv : sMap.map) if (kv.second == t && kv.first != b) kv.second.clear();
+            sMap.map[b] = t;
+            sMap.preset = "Your mapping";
+            sMap.sel = b;
+            ++sMap.ver;
+            changed();
+            return LLSD().with("ok", true);
+        }
+        if (op == "map_options")
+        {
+            if (a.has("tpose")) sMap.tpose = a["tpose"].asBoolean();
+            if (a.has("body")) { const S32 bt = a["body"].isString() ? MR::bodyFromId(a["body"].asString()) : (S32)a["body"].asInteger(); if (bt >= 0) sMap.body = llclamp(bt, 0, (S32)MR::BODY_COUNT - 1); sMap.tpose = sMap.body == MR::BODY_HUMANOID && (!a.has("tpose") || a["tpose"].asBoolean()); }
+            ++sMap.ver;
+            changed();
+            return LLSD().with("ok", true);
+        }
+        if (op == "map_still" || op == "map_cancel")
+        {
+            if (op == "map_cancel")
+            {
+                pushUndo();
+                std::vector<Obj> keep;
+                for (auto& x : sL.objs) if (std::find(sMap.objIds.begin(), sMap.objIds.end(), x.id) == sMap.objIds.end()) keep.push_back(x);
+                sL.objs.swap(keep);
+                sL.active = sL.objs.empty() ? -1 : 0;
+                sL.hint = "Import cancelled.";
+            }
+            else sL.hint = sMap.file + " stays a still mesh (its skeleton was left out).";
+            sMap = RigMap();
+            changed();
+            return LLSD().with("ok", true);
+        }
+        if (op == "map_markers")
+        {
+            // the still objects stay; the biggest gets markers
+            Obj* big = nullptr;
+            size_t most = 0;
+            for (auto& x : sL.objs)
+                if (std::find(sMap.objIds.begin(), sMap.objIds.end(), x.id) != sMap.objIds.end() && x.mesh.p.size() > most) { most = x.mesh.p.size(); big = &x; }
+            const S32 body = sMap.body;
+            sMap = RigMap();
+            if (!big) return fail("nothing to rig");
+            selectObjectsNone();
+            for (S32 i = 0; i < isz(sL.objs.size()); ++i) if (sL.objs[(size_t)i].id == big->id) { sL.objs[(size_t)i].sel = true; sL.active = i; }
+            pushUndo();
+            rigStart(*activeObj(), LLSD().with("body", body));
+            changed();
+            return LLSD().with("ok", true);
+        }
+        if (op == "map_apply")
+        {
+            if (sImport) return fail("busy");
+            size_t mapped = 0;
+            for (const auto& kv : sMap.map) if (!kv.second.empty()) ++mapped;
+            if (sk.find("mPelvis") < 0 || mapped < 1) return fail("map at least the root (hips / pelvis) to mPelvis");
+            bool root = false;
+            for (const auto& kv : sMap.map) root = root || kv.second == "mPelvis";
+            if (!root) return fail("one bone must be mPelvis (the hips or the root)");
+            auto job = std::make_shared<ImportJob>();
+            job->path = sMap.file;
+            job->rigKind = sMap.preset;
+            job->body = sMap.body;
+            job->replaceIds = sMap.objIds;
+            MGRig::BoneMap bm;
+            bm.name = sMap.preset;
+            for (const auto& kv : sMap.map) if (!kv.second.empty()) bm.rename[kv.first] = kv.second;
+            MGRig::Options opt;
+            opt.tpose = sMap.tpose && sMap.body == MR::BODY_HUMANOID;
+            opt.jointPositions = true;
+            auto src = std::make_shared<MGRig::Model>(std::move(sMap.src));
+            const std::string file = sMap.file;
+            sMap = RigMap();
+            sImport = job;
+            sL.hint = "Applying the mapping to " + file + "...";
+            changed();
+            std::thread([job, bm, opt, src]()
+            {
+                std::vector<MGRig::SlBone> sl;
+                MGRig::Model out;
+                MGRig::Report rep;
+                std::string err;
+                if (!MGRig::loadSlSkeleton(gDirUtilp->getExpandedFilename(LL_PATH_CHARACTER, "avatar_skeleton.xml"), sl)) err = "skeleton";
+                else if (!MGRig::convert(*src, bm, sl, opt, out, rep) || out.meshes.empty()) err = out.error.empty() ? std::string("convert") : out.error;
+                if (err.empty())
+                {
+                    for (auto& m : src->meshes) if (!m.rigged || m.weights.empty()) out.meshes.push_back(m);
+                    for (const auto& f : rep.fallback) job->notes.push_back("Unmapped bone " + f + ": its weights went to its parent.");
+                    if (job->notes.size() > 4) { const size_t n = job->notes.size(); job->notes.resize(3); job->notes.push_back("... " + std::to_string(n - 3) + " more unmapped bones."); }
+                    for (const auto& w : rep.warnings) job->notes.push_back(w == "scale" ? std::string("Its size looks wrong for a character: check it against your avatar.") : w);
+                }
+                std::lock_guard<std::mutex> g(job->lock);
+                job->model = std::move(out);
+                job->error = err;
+                job->done = true;
+            }).detach();
+            return LLSD().with("ok", true).with("started", true);
+        }
+        if (op == "map_save")
+        {
+            std::string nm = a["name"].asString();
+            LLStringUtil::trim(nm);
+            if (nm.empty()) nm = "My map " + sMap.file;
+            for (char& ch : nm) if (ch == '\t' || ch == '\n' || ch == '\r') ch = ' ';
+            std::string txt;
+            readFile(rigUserMapsPath(), txt);
+            txt += "#map\t" + nm + "\n";
+            for (const auto& kv : sMap.map) if (!kv.second.empty()) txt += "r\t" + kv.first + "\t" + kv.second + "\n";
+            if (!writeFile(rigUserMapsPath(), txt)) return fail("the map could not be saved");
+            rigMapsLoaded() = false;
+            sMap.preset = nm;
+            ++sMap.ver;
+            changed();
+            return LLSD().with("ok", true).with("preset", nm);
+        }
+        return fail("op: map_get map_sel map_preset map_set map_options map_apply map_markers map_still map_cancel map_save");
+    }
+
+    LLSD mapLLSD()
+    {
+        LLSD m;
+        m["on"] = sMap.on;
+        if (!sMap.on) return m;
+        size_t mapped = 0, missing = 0;
+        for (const auto& b : sMap.bones)
+        {
+            auto it = sMap.map.find(b);
+            const bool has = it != sMap.map.end() && !it->second.empty();
+            if (has) ++mapped;
+            else if (sMap.weighted.count(b)) ++missing;
+        }
+        bool root = false;
+        for (const auto& kv : sMap.map) root = root || kv.second == "mPelvis";
+        auto sel = sMap.map.find(sMap.sel);
+        m["file"] = sMap.file;
+        m["ver"] = (S32)sMap.ver;
+        m["preset"] = sMap.preset;
+        m["detected"] = sMap.detected;
+        m["bones"] = (S32)sMap.bones.size();
+        m["mapped"] = (S32)mapped;
+        m["unmapped"] = (S32)missing;
+        m["root"] = root;
+        m["sel"] = sMap.sel;
+        m["selSl"] = sel != sMap.map.end() ? sel->second : std::string();
+        m["body"] = sMap.body;
+        m["tpose"] = sMap.tpose;
+        m["busy"] = sImport != nullptr;
+        return m;
+    }
+
+    // the file's skeleton in the 3D view while mapping: mapped bones cyan, weighted unmapped orange
+    LLVector3 mapAgent(const MGRig::Joint& j)
+    {
+        const V3 p((F32)j.bind[3], (F32)j.bind[7], (F32)(j.bind[11] - sMap.zmin));
+        return gAgent.getPosAgentFromGlobal(sMap.at) + L3(MR::fromRig(MR::Frame(), p));
+    }
+    void mapOverlay()
+    {
+        if (!sMap.on || sWS != WS_RIG) return;
+        const auto& J = sMap.src.joints;
+        for (const auto& j : J)
+        {
+            LLCoordGL a, c;
+            if (!proj(mapAgent(j), a)) continue;
+            const std::string n = MGRig::plainName(j.name);
+            auto it = sMap.map.find(n);
+            const bool mapped = it != sMap.map.end() && !it->second.empty();
+            const bool sel = n == sMap.sel;
+            if (j.parent >= 0 && (size_t)j.parent < J.size() && proj(mapAgent(J[(size_t)j.parent]), c))
+                gl_line_2d(c.mX, c.mY, a.mX, a.mY, mapped ? LLColor4(0.f, 0.83f, 1.f, 0.7f) : LLColor4(0.8f, 0.8f, 0.8f, 0.35f));
+            const LLColor4 col = sel ? LLColor4::white : (mapped ? LLColor4(0.f, 0.83f, 1.f, 1.f) : (sMap.weighted.count(n) ? LLColor4(1.f, 0.6f, 0.2f, 1.f) : LLColor4(0.6f, 0.6f, 0.6f, 0.6f)));
+            gGL.color4fv(col.mV);
+            gl_circle_2d((F32)a.mX, (F32)a.mY, sel ? 6.f : 3.5f, 12, true);
+            if (sel) text(n + "  >  " + (mapped ? it->second : std::string("(its parent)")), a.mX + 10, a.mY - 4, LLColor4::white);
+        }
+    }
+    bool mapMouse(S32 x, S32 y)
+    {
+        if (!sMap.on || sWS != WS_RIG) return false;
+        std::string best;
+        F32 bd = 144.f;
+        for (const auto& j : sMap.src.joints)
+        {
+            LLCoordGL c;
+            if (!proj(mapAgent(j), c)) continue;
+            const F32 dx = (F32)(c.mX - x), dy = (F32)(c.mY - y);
+            if (dx * dx + dy * dy < bd) { bd = dx * dx + dy * dy; best = MGRig::plainName(j.name); }
+        }
+        if (best.empty()) return false;
+        sMap.sel = best;
+        ++sMap.ver;
+        changed();
+        return true;
+    }
+
+    void importAny(bool yUp)
+    {
+        if (sL.picking || sImport) return;
+        sL.picking = true;
+        LLFilePickerReplyThread::startPicker(
+            [yUp](const std::vector<std::string>& files, LLFilePicker::ELoadFilter, LLFilePicker::ESaveFilter)
+            {
+                sL.picking = false;
+                if (files.empty()) return;
+                if (importIsModel(files[0])) { importStart(files[0]); return; }
+                importObjFile(files[0], yUp);
+            },
+            LLFilePicker::FFLOAD_ALL, false,
+            [](const std::vector<std::string>&, LLFilePicker::ELoadFilter, LLFilePicker::ESaveFilter) { sL.picking = false; });
+    }
+
+
+    // ------------------------------------------------------------------ Rig extras: weight copy, conversions, glTF, Creator Lab
+    // weights copied from a rigged surface (a devkit, your worn body): each point takes the nearest
+    // point of its surface's weights; points farther than maxDist keep theirs. The binds stay the
+    // rig's own (its joints), whatever the source's were.
+    std::string rigCopyFromFile(Obj& o, const MGCreatorDae::File& src, F32 maxDist)
+    {
+        RigObj* r = rigEdit(o);
+        std::vector<double> flat;
+        for (const V3& p : rigPoints(o, *r)) { flat.push_back(p.x); flat.push_back(p.y); flat.push_back(p.z); }
+        const MGCreatorWeights::Mat I = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+        if (r->skin.weights.size() != o.mesh.p.size()) r->skin.weights.assign(o.mesh.p.size(), MGCreatorWeights::VertexWeights());
+        const MGCreatorWeights::Stats st = MGCreatorWeights::copyFromDevkit(r->skin, flat, I, src, maxDist, &rigVolumes());
+        // only Second Life bones stay; the rest go to the nearest SL parent
+        const MR::Skeleton& sk = rigSkel();
+        MR::Skin s;
+        s.weights.assign(r->skin.weights.size(), MGCreatorWeights::VertexWeights());
+        for (size_t v = 0; v < r->skin.weights.size(); ++v)
+            for (const auto& jw : r->skin.weights[v])
+            {
+                if (jw.first < 0 || (size_t)jw.first >= r->skin.joints.size()) continue;
+                const std::string n = MGRig::plainName(r->skin.joints[(size_t)jw.first]);
+                if (sk.find(n) < 0) continue;
+                s.weights[v].push_back({ MR::jointIndex(s, n, MR::translate(V3())), jw.second });
+            }
+        r->skin = s;
+        MR::setBinds(r->skin, sk, r->joints);
+        MGCreatorWeights::limit(r->skin, 4, 0.001);
+        for (const auto& w : r->skin.weights) for (const auto& jw : w) if (sk.find(r->skin.joints[(size_t)jw.first]) >= 0 && sk.bones[(size_t)sk.find(r->skin.joints[(size_t)jw.first])].volume) r->fitted = true;
+        if (r->stage < 2) r->stage = 2;
+        r->topo = topoSig(o.mesh);
+        r->bindPos = rigPoints(o, *r);
+        r->bindTris = MR::triangles(o.mesh);
+        r->ver = o.ver;
+        rigWeightsDirty();
+        return std::to_string(st.changed) + " points took the weights" + (st.tooFar ? " (" + std::to_string(st.tooFar) + " too far kept theirs)" : std::string());
+    }
+
+    // one bone's weights handed to another (classic hands, the face off, fitted off)
+    size_t rigMergeTo(MR::Skin& s, const std::function<std::string(const std::string&)>& to)
+    {
+        size_t changed = 0;
+        MR::Skin out;
+        out.weights.assign(s.weights.size(), MGCreatorWeights::VertexWeights());
+        for (size_t v = 0; v < s.weights.size(); ++v)
+        {
+            std::map<std::string, double> acc;
+            bool moved = false;
+            for (const auto& jw : s.weights[v])
+            {
+                const std::string& n = s.joints[(size_t)jw.first];
+                const std::string t = to(n);
+                moved = moved || t != n;
+                acc[t] += jw.second;
+            }
+            if (moved) ++changed;
+            for (const auto& kv : acc) out.weights[v].push_back({ MR::jointIndex(out, kv.first, MR::translate(V3())), kv.second });
+        }
+        s = out;
+        return changed;
+    }
+
+    // a skinned glTF (Y up, metres) for other tools: one mesh, a primitive per face slot, the joints as nodes
+    bool rigWriteGltf(const Obj& o, const std::string& path, std::string& err)
+    {
+        MGRig::Model m;
+        if (!rigModel(o, m, err) || m.meshes.empty()) return false;
+        const MGRig::Mesh& mesh = m.meshes[0];
+        const MR::Skeleton& sk = rigSkel();
+        auto G = [](F64 x, F64 y, F64 z) { return std::array<F32, 3>{ { (F32)y, (F32)z, (F32)x } }; };   // SL (X fwd, Y left, Z up) -> glTF (Y up, Z fwd)
+        tinygltf::Model gm;
+        gm.asset.version = "2.0";
+        gm.asset.generator = "MasterGate Viewer Mesh Lab";
+        // the joints as nodes (local translations), then the mesh node
+        std::map<std::string, S32> nodeOf;
+        for (size_t i = 0; i < m.joints.size(); ++i)
+        {
+            tinygltf::Node n;
+            n.name = m.joints[i].name;
+            const MGRig::Joint& j = m.joints[i];
+            F64 px = 0, py = 0, pz = 0;
+            if (j.parent >= 0) { const MGRig::Joint& p = m.joints[(size_t)j.parent]; px = p.bind[3]; py = p.bind[7]; pz = p.bind[11]; }
+            const auto t = G(j.bind[3] - px, j.bind[7] - py, j.bind[11] - pz);
+            n.translation = { t[0], t[1], t[2] };
+            nodeOf[j.name] = (S32)gm.nodes.size();
+            gm.nodes.push_back(n);
+        }
+        for (size_t i = 0; i < m.joints.size(); ++i)
+            if (m.joints[i].parent >= 0) gm.nodes[(size_t)m.joints[i].parent].children.push_back((S32)i);
+        // the skin: SL joints the mesh uses (volumes fold into their parent bone)
+        std::vector<S32> skinNodes;
+        std::map<S32, S32> skinIndex;   // mesh.skinJoints index -> skin joint index
+        for (size_t i = 0; i < mesh.skinJoints.size(); ++i)
+        {
+            std::string n = mesh.skinJoints[i];
+            S32 b = sk.find(n);
+            while (b >= 0 && (sk.bones[(size_t)b].volume || !nodeOf.count(sk.bones[(size_t)b].name))) b = sk.bones[(size_t)b].parent;
+            if (b < 0) continue;
+            const S32 node = nodeOf[sk.bones[(size_t)b].name];
+            auto it = std::find(skinNodes.begin(), skinNodes.end(), node);
+            if (it == skinNodes.end()) { skinIndex[(S32)i] = (S32)skinNodes.size(); skinNodes.push_back(node); }
+            else skinIndex[(S32)i] = (S32)(it - skinNodes.begin());
+        }
+        if (skinNodes.empty()) { err = "no_joints"; return false; }
+        // the data
+        const size_t nv = mesh.vertexCount();
+        std::vector<F32> pos, nrm, uv, wts;
+        std::vector<U16> jts;
+        F32 lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
+        for (size_t v = 0; v < nv; ++v)
+        {
+            const auto p = G(mesh.pos[v * 3], mesh.pos[v * 3 + 1], mesh.pos[v * 3 + 2]);
+            for (int k = 0; k < 3; ++k) { pos.push_back(p[(size_t)k]); lo[k] = llmin(lo[k], p[(size_t)k]); hi[k] = llmax(hi[k], p[(size_t)k]); }
+            const auto q = G(mesh.nrm[v * 3], mesh.nrm[v * 3 + 1], mesh.nrm[v * 3 + 2]);
+            for (int k = 0; k < 3; ++k) nrm.push_back(q[(size_t)k]);
+            if (!mesh.uv.empty()) { uv.push_back((F32)mesh.uv[v * 2]); uv.push_back(1.f - (F32)mesh.uv[v * 2 + 1]); }
+            std::map<S32, F64> acc;
+            if (v < mesh.weights.size()) for (const auto& jw : mesh.weights[v]) { auto it = skinIndex.find(jw.first); if (it != skinIndex.end()) acc[it->second] += jw.second; }
+            std::vector<std::pair<S32, F64>> w(acc.begin(), acc.end());
+            std::sort(w.begin(), w.end(), [](const std::pair<S32, F64>& a, const std::pair<S32, F64>& b) { return a.second > b.second; });
+            if (w.size() > 4) w.resize(4);
+            F64 sum = 0.0;
+            for (const auto& x : w) sum += x.second;
+            for (size_t k = 0; k < 4; ++k)
+            {
+                jts.push_back(k < w.size() ? (U16)w[k].first : (U16)0);
+                wts.push_back(k < w.size() && sum > 0.0 ? (F32)(w[k].second / sum) : (k == 0 && w.empty() ? 1.f : 0.f));
+            }
+        }
+        std::vector<F32> ibm;
+        for (S32 node : skinNodes)
+        {
+            const MGRig::Joint* j = nullptr;
+            for (const auto& x : m.joints) if (nodeOf[x.name] == node) j = &x;
+            const auto t = j ? G(-j->bind[3], -j->bind[7], -j->bind[11]) : std::array<F32, 3>{ { 0.f, 0.f, 0.f } };
+            const F32 M[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, t[0], t[1], t[2], 1 };   // column-major: a translation
+            ibm.insert(ibm.end(), M, M + 16);
+        }
+        tinygltf::Buffer buf;
+        auto addView = [&](const void* data, size_t bytes, S32 target) -> S32
+        {
+            while (buf.data.size() % 4) buf.data.push_back(0);
+            tinygltf::BufferView bv;
+            bv.buffer = 0;
+            bv.byteOffset = buf.data.size();
+            bv.byteLength = bytes;
+            if (target) bv.target = target;
+            const U8* b = (const U8*)data;
+            buf.data.insert(buf.data.end(), b, b + bytes);
+            gm.bufferViews.push_back(bv);
+            return (S32)gm.bufferViews.size() - 1;
+        };
+        auto addAcc = [&](S32 view, S32 comp, size_t count, S32 type) -> S32
+        {
+            tinygltf::Accessor a;
+            a.bufferView = view;
+            a.componentType = comp;
+            a.count = count;
+            a.type = type;
+            gm.accessors.push_back(a);
+            return (S32)gm.accessors.size() - 1;
+        };
+        const S32 aPos = addAcc(addView(pos.data(), pos.size() * 4, TINYGLTF_TARGET_ARRAY_BUFFER), TINYGLTF_COMPONENT_TYPE_FLOAT, nv, TINYGLTF_TYPE_VEC3);
+        gm.accessors[(size_t)aPos].minValues = { lo[0], lo[1], lo[2] };
+        gm.accessors[(size_t)aPos].maxValues = { hi[0], hi[1], hi[2] };
+        const S32 aNrm = addAcc(addView(nrm.data(), nrm.size() * 4, TINYGLTF_TARGET_ARRAY_BUFFER), TINYGLTF_COMPONENT_TYPE_FLOAT, nv, TINYGLTF_TYPE_VEC3);
+        const S32 aUv = uv.empty() ? -1 : addAcc(addView(uv.data(), uv.size() * 4, TINYGLTF_TARGET_ARRAY_BUFFER), TINYGLTF_COMPONENT_TYPE_FLOAT, nv, TINYGLTF_TYPE_VEC2);
+        const S32 aJ = addAcc(addView(jts.data(), jts.size() * 2, TINYGLTF_TARGET_ARRAY_BUFFER), TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT, nv, TINYGLTF_TYPE_VEC4);
+        const S32 aW = addAcc(addView(wts.data(), wts.size() * 4, TINYGLTF_TARGET_ARRAY_BUFFER), TINYGLTF_COMPONENT_TYPE_FLOAT, nv, TINYGLTF_TYPE_VEC4);
+        const S32 aIbm = addAcc(addView(ibm.data(), ibm.size() * 4, 0), TINYGLTF_COMPONENT_TYPE_FLOAT, skinNodes.size(), TINYGLTF_TYPE_MAT4);
+        tinygltf::Mesh gmesh;
+        gmesh.name = o.name;
+        for (size_t mi = 0; mi < mesh.materials.size(); ++mi)
+        {
+            std::vector<U32> idx;
+            for (size_t t = 0; t < mesh.tris.size(); ++t)
+                if (mesh.triMat[t] == (S32)mi) for (int k = 0; k < 3; ++k) idx.push_back((U32)mesh.tris[t][(size_t)k]);
+            if (idx.empty()) continue;
+            tinygltf::Material mat;
+            mat.name = mesh.materials[mi];
+            const S32 slot = llclamp((S32)mi, 0, MM::MAX_MATERIALS - 1);
+            mat.pbrMetallicRoughness.baseColorFactor = { o.col[slot][0], o.col[slot][1], o.col[slot][2], 1.0 };
+            gm.materials.push_back(mat);
+            tinygltf::Primitive pr;
+            pr.attributes["POSITION"] = aPos;
+            pr.attributes["NORMAL"] = aNrm;
+            if (aUv >= 0) pr.attributes["TEXCOORD_0"] = aUv;
+            pr.attributes["JOINTS_0"] = aJ;
+            pr.attributes["WEIGHTS_0"] = aW;
+            pr.indices = addAcc(addView(idx.data(), idx.size() * 4, TINYGLTF_TARGET_ELEMENT_ARRAY_BUFFER), TINYGLTF_COMPONENT_TYPE_UNSIGNED_INT, idx.size(), TINYGLTF_TYPE_SCALAR);
+            pr.material = (S32)gm.materials.size() - 1;
+            pr.mode = TINYGLTF_MODE_TRIANGLES;
+            gmesh.primitives.push_back(pr);
+        }
+        gm.meshes.push_back(gmesh);
+        gm.buffers.push_back(buf);
+        tinygltf::Skin skin;
+        skin.name = o.name + " skin";
+        skin.joints = skinNodes;
+        skin.inverseBindMatrices = aIbm;
+        gm.skins.push_back(skin);
+        tinygltf::Node meshNode;
+        meshNode.name = o.name;
+        meshNode.mesh = 0;
+        meshNode.skin = 0;
+        gm.nodes.push_back(meshNode);
+        tinygltf::Scene sc;
+        sc.name = o.name;
+        for (size_t i = 0; i < m.joints.size(); ++i) if (m.joints[i].parent < 0) sc.nodes.push_back((S32)i);
+        sc.nodes.push_back((S32)gm.nodes.size() - 1);
+        gm.scenes.push_back(sc);
+        gm.defaultScene = 0;
+        tinygltf::TinyGLTF w;
+        if (!w.WriteGltfSceneToFile(&gm, path, false, true, true, false)) { err = "write"; return false; }
+        return true;
+    }
+
+    // a bone mapping kept as a map file of yours (it shows with the others next time)
+    std::string rigUserMapsPath() { return gDirUtilp->add(subDir("rig"), "my_maps.txt"); }
+
+    LLSD rigExtra(const std::string& op, Obj& o, const LLSD& a)
+    {
+        const MR::Skeleton& sk = rigSkel();
+        if (!o.rig || o.rig->stage < 2) return fail("bind first");
+        if (op == "copy_body")
+        {
+            MGCreatorDae::File body;
+            const std::string e = MGPhoneCreator::bodyWeightSource(body);
+            if (!e.empty()) return fail(e == "avatar" ? std::string("your avatar is not ready") : "your worn body could not be read (" + e + ")");
+            pushUndo();
+            sL.hint = "From your body: " + rigCopyFromFile(o, body, a.has("distance") ? (F32)a["distance"].asReal() : 0.08f) + ". Only its weights were used.";
+            sL.dirty = true;
+            return LLSD().with("ok", true);
+        }
+        if (op == "copy_devkit")
+        {
+            if (sL.picking) return fail("busy");
+            sL.picking = true;
+            const U32 id = o.id;
+            LLFilePickerReplyThread::startPicker(
+                [id](const std::vector<std::string>& files, LLFilePicker::ELoadFilter, LLFilePicker::ESaveFilter)
+                {
+                    sL.picking = false;
+                    if (files.empty()) return;
+                    Obj* ob = nullptr;
+                    for (auto& x : sL.objs) if (x.id == id) ob = &x;
+                    if (!ob || !ob->rig) return;
+                    MGCreatorDae::File dev;
+                    if (!MGCreatorDae::read(files[0], dev) || dev.meshes.empty()) { sL.hint = "That devkit could not be read (a rigged .dae)."; changed(); return; }
+                    pushUndo();
+                    sL.hint = "From " + gDirUtilp->getBaseFileName(files[0], false) + ": " + rigCopyFromFile(*ob, dev, 0.08f) + ".";
+                    sL.dirty = true;
+                    changed();
+                },
+                LLFilePicker::FFLOAD_COLLADA, false,
+                [](const std::vector<std::string>&, LLFilePicker::ELoadFilter, LLFilePicker::ESaveFilter) { sL.picking = false; });
+            return LLSD().with("ok", true);
+        }
+        if (op == "to_fitted" || op == "from_fitted" || op == "hands_classic" || op == "face_off")
+        {
+            pushUndo();
+            RigObj* r = rigEdit(o);
+            std::string h;
+            if (op == "to_fitted")
+            {
+                std::vector<double> flat;
+                for (const V3& p : rigPoints(o, *r)) { flat.push_back(p.x); flat.push_back(p.y); flat.push_back(p.z); }
+                const MGCreatorWeights::Mat I = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+                const auto st = MGCreatorWeights::toFitted(r->skin, flat, I, rigVolumes(), a.has("amount") ? llclamp(a["amount"].asReal(), 0.05, 1.0) : (F64)r->fittedShare);
+                r->fitted = true;
+                h = std::to_string(st.changed) + " points now follow the shape sliders (fitted mesh).";
+            }
+            else
+            {
+                const size_t c = rigMergeTo(r->skin, [&](const std::string& n) -> std::string
+                {
+                    const S32 b = sk.find(n);
+                    if (b < 0) return n;
+                    const MR::Bone& B = sk.bones[(size_t)b];
+                    if (op == "from_fitted") return B.volume && B.parent >= 0 ? sk.bones[(size_t)B.parent].name : n;
+                    if (op == "hands_classic") return MR::fingerOf(n) ? (n.find("Left") != std::string::npos ? std::string("mWristLeft") : std::string("mWristRight")) : n;
+                    return MR::setOf(B) == MR::SET_FACE || n == "mEyeLeft" || n == "mEyeRight" ? std::string("mHead") : n;
+                });
+                if (op == "from_fitted") r->fitted = false;
+                if (op == "hands_classic") r->sets &= ~(unsigned)MR::SET_HANDS;
+                if (op == "face_off") { r->faceWeights = false; r->sets &= ~(unsigned)MR::SET_FACE; }
+                h = std::to_string(c) + (op == "from_fitted" ? " points back on the bones only (not fitted)." : (op == "hands_classic" ? " points of the fingers now follow the wrists (no Bento hands)." : " points of the face now follow the head."));
+            }
+            MR::setBinds(r->skin, sk, r->joints);
+            rigWeightsDirty();
+            sL.hint = h;
+            sL.dirty = true;
+            return LLSD().with("ok", true);
+        }
+        if (op == "hands_bento")
+        {
+            // finger bones added to a rig without them: finger markers and joints, then the wrists'
+            // points share their weight with the fingers (the rest of the weights stay as they are)
+            if (o.rig->sets & MR::SET_HANDS) return fail("it has Bento hands already");
+            if (o.rig->body != MR::BODY_HUMANOID && o.rig->body != MR::BODY_ROBOT) return fail("only hands of a humanoid");
+            pushUndo();
+            RigObj* r = rigEdit(o);
+            r->sets |= MR::SET_HANDS;
+            r->fingers = 5;
+            MR::Frame f = r->frame;
+            MR::Points g;
+            std::string err;
+            if (MR::guessMarkers(o.mesh, f, r->sets, r->fingers, r->body, g, err))
+                for (const auto& kv : g) { const MR::MarkerDef* d = MR::markerDef(kv.first); if (d && d->finger) r->markers[kv.first] = kv.second; }
+            MR::Points mr, jn;
+            for (const auto& kv : r->markers) mr[kv.first] = MR::toRig(r->frame, kv.second);
+            if (!MR::fit(sk, mr, r->sets, r->fingers, jn, err)) return fail(err);
+            for (const auto& kv : jn) if (MR::fingerOf(kv.first.substr(0, kv.first.find('.'))) && !r->joints.count(kv.first)) r->joints[kv.first] = kv.second;
+            // new weights for the whole mesh, used only where a wrist had them
+            MR::BindOptions bo;
+            bo.sets = r->sets;
+            bo.fingers = 5;
+            bo.faceWeights = r->faceWeights;
+            bo.body = r->body;
+            MR::Skin fresh;
+            const std::vector<V3> P = rigPoints(o, *r);
+            if (!MR::bind(P, MR::triangles(o.mesh), sk, r->joints, bo, fresh, err)) return fail(err);
+            size_t changed = 0;
+            MR::Skin out = r->skin;
+            for (size_t v = 0; v < out.weights.size() && v < fresh.weights.size(); ++v)
+            {
+                for (const char* side : { "Left", "Right" })
+                {
+                    const std::string wrist = std::string("mWrist") + side;
+                    double share = 0.0;
+                    for (const auto& jw : out.weights[v]) if (out.joints[(size_t)jw.first] == wrist) share += jw.second;
+                    if (share < 0.05) continue;
+                    // the new weights of this hand (wrist + fingers), scaled to the wrist's share
+                    std::vector<std::pair<std::string, double>> hand;
+                    double sum = 0.0;
+                    for (const auto& jw : fresh.weights[v])
+                    {
+                        const std::string& n = fresh.joints[(size_t)jw.first];
+                        if (n == wrist || (MR::fingerOf(n) && n.find(side) != std::string::npos)) { hand.push_back({ n, jw.second }); sum += jw.second; }
+                    }
+                    if (sum < 1e-6) continue;
+                    MGCreatorWeights::VertexWeights nw;
+                    for (const auto& jw : out.weights[v]) if (out.joints[(size_t)jw.first] != wrist) nw.push_back(jw);
+                    for (const auto& hw : hand) nw.push_back({ MR::jointIndex(out, hw.first, MR::translate(V3())), share * hw.second / sum });
+                    out.weights[v] = nw;
+                    ++changed;
+                }
+            }
+            r->skin = out;
+            MR::setBinds(r->skin, sk, r->joints);
+            MGCreatorWeights::limit(r->skin, 4, 0.01);
+            rigWeightsDirty();
+            sL.hint = std::to_string(changed) + " hand points now follow the fingers (Bento hands). Check the finger markers and joints, then the weights.";
+            sL.dirty = true;
+            return LLSD().with("ok", true);
+        }
+        if (op == "to_sl_shape")
+        {
+            if (o.rig->body != MR::BODY_HUMANOID) return fail("only a humanoid can take Second Life's shape");
+            if (!o.rig->keepProportions) return fail("it has Second Life's shape already");
+            pushUndo();
+            RigObj* r = rigEdit(o);
+            std::vector<V3> P = rigPoints(o, *r);
+            MR::straighten(sk, r->joints, true, r->skin, P, r->notes);
+            for (size_t i = 0; i < o.mesh.p.size() && i < P.size(); ++i) o.mesh.p[i] = MR::fromRig(r->frame, P[i]);
+            r->keepProportions = false;
+            MR::setBinds(r->skin, sk, r->joints);
+            touch(o);
+            r->topo = topoSig(o.mesh);
+            r->bindPos = rigPoints(o, *r);
+            r->ver = o.ver;
+            sL.hint = "It has Second Life's proportions now: no joint positions needed, the shape sliders apply.";
+            return LLSD().with("ok", true);
+        }
+        if (op == "export_gltf")
+        {
+            std::string err, name = cleanName(o.name);
+            if (name.empty()) name = "rigged";
+            const std::string path = gDirUtilp->add(subDir("export"), name + "_rigged.gltf");
+            if (!rigWriteGltf(o, path, err)) return fail("the glTF could not be written (" + err + ")");
+            sL.hint = "Saved " + path + " (skinned glTF, Y up, for other tools).";
+            return LLSD().with("ok", true).with("path", gDirUtilp->getBaseFileName(path, false));
+        }
+        if (op == "try_on")
+        {
+            MGRig::Model m;
+            std::string err, name = cleanName(o.name);
+            if (name.empty()) name = "rigged";
+            const std::string path = gDirUtilp->add(subDir("export"), name + "_rigged.dae");
+            if (!rigModel(o, m, err) || !MGRig::writeDae(m, path, err)) return fail("the rigged file could not be written (" + err + ")");
+            const LLSD r = MGPhoneCreator::openFile(path);
+            if (r.has("ok") && !r["ok"].asBoolean()) return fail("Creator Lab could not open it (" + r["error"].asString() + ")");
+            sL.hint = "Open Creator Lab on MG Phone: " + name + "_rigged.dae is loaded there to wear, fit and drape on your avatar.";
+            return LLSD().with("ok", true);
+        }
+        return fail("op");
+    }
+
     LLSD aiCmd(const LLSD& a)
     {
         const std::string what = a["do"].asString();
@@ -17217,6 +21257,9 @@ namespace
             if (notes.size()) r["notes"] = notes;
             return r;
         };
+        if (what == "sculpt") return aiSculpt(a, notes);
+        if (what == "rig") return aiRig(a, notes);
+        if (what == "paint") return aiPaint(a, notes);
         if (what == "add")
         {
             const std::string kind = a["kind"].asString().empty() ? std::string("primitive") : a["kind"].asString();
@@ -17510,7 +21553,7 @@ namespace MGPhoneMeshLab
         }
         if (sHelp && (key == KEY_ESCAPE || key == KEY_F1)) { sHelp = false; return true; }
         if (key == KEY_F1 && !sM.on) { sHelp = true; return true; }
-        if (!sM.on && !sC.on && (mask & MASK_CONTROL) && !(mask & (MASK_ALT | MASK_SHIFT)) && key >= '1' && key <= '7') { setWorkspace(WS_ORDER[key - '1']); return true; }
+        if (!sM.on && !sC.on && (mask & MASK_CONTROL) && !(mask & (MASK_ALT | MASK_SHIFT)) && key >= '1' && (S32)(key - '1') < wsCount()) { setWorkspace(wsOrder((S32)(key - '1'))); return true; }
         // Optimize: L looks at the LODs, 1-4 picks one, A the one Second Life draws from here
         if (sWS == WS_OPT && !sM.on && !sC.on && !sL.edit && !(mask & (MASK_CONTROL | MASK_ALT | MASK_SHIFT)))
         {
@@ -17529,6 +21572,7 @@ namespace MGPhoneMeshLab
         if (quvKey(key, mask)) return true;
         if (paintKey(key, mask)) return true;
         if (sculptKey(key, mask)) return true;
+        if (rigKey(key, mask)) return true;
         if (sC.on)
         {
             // circle select: done with Esc / Enter / C / Space; any other key ends it and does its job
@@ -17575,6 +21619,9 @@ namespace MGPhoneMeshLab
         sculptIdle();
         quvIdle();
         stackSync();
+        rigSync();
+        rigIdle();
+        importPoll();
         shipPoll();
         if (sSaveUI) { sSaveUI = false; saveUI(); }
         static LLFrameTimer sClean;
@@ -17591,6 +21638,7 @@ namespace MGPhoneMeshLab
     void onClose() { closeLab(); }
 
     bool isOpen() { return sL.open; }
+    LLSD features() { return LLSD().with("rig", rigOn()).with("import", true); }
     void atExit() { if (sL.open && sL.dirty && !sL.objs.empty()) autosaveNow(); lockSet(false); }
     void keepAlive() { if (sL.open) sL.ping.reset(); }
 
@@ -17615,6 +21663,7 @@ namespace MGPhoneMeshLab
             quvStop(true);
             curveStop();
             keepUnsaved();
+            rigDropPending();
             sL.objs.clear();
             sL.active = -1;
             sL.edit = false;
@@ -17699,11 +21748,12 @@ namespace MGPhoneMeshLab
             S32 w = -1;
             if (args["ws"].isInteger() || args["ws"].isReal()) w = (S32)args["ws"].asInteger();
             else { const std::string n = args["ws"].asString(); for (int i = 0; i < WS_COUNT; ++i) if (LLStringUtil::compareInsensitive(n, WS_NAMES[i]) == 0) w = i; }
-            if (w < 0 || w >= WS_COUNT) return fail("ws");
+            if (w < 0 || w >= WS_COUNT || (w == WS_RIG && !rigOn())) return fail("ws");
             setWorkspace(w);
             return stateLLSD();
         }
         if (cmd == "mlab_sculpt") return sculptCmd(args);
+        if (cmd == "mlab_rig") return rigCmd(args);
         if (cmd == "mlab_opt") return optCmd(args);
         if (cmd == "mlab_quv") return quvCmd(args);
         if (cmd == "mlab_select")
@@ -17820,7 +21870,7 @@ namespace MGPhoneMeshLab
             }
             return fail("what");
         }
-        if (cmd == "mlab_import") { importObj(!args.has("yup") || args["yup"].asBoolean()); return ok; }
+        if (cmd == "mlab_import") { importAny(!args.has("yup") || args["yup"].asBoolean()); return ok; }
         if (cmd == "mlab_export") { exportDae(args["selected"].asBoolean()); return ok; }
         if (cmd == "mlab_upload") { uploadScene(args["selected"].asBoolean()); return LLSD().with("ok", true).with("hint", sL.hint); }
         if (cmd == "mlab_view") { viewCmd(args["view"].asString()); return ok; }

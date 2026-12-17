@@ -166,6 +166,7 @@ set(viewer_SOURCE_FILES
     mgmeshbake.cpp # <MG/> Mesh Lab: texture baking (material transfer, AO, edges, high to low)
     mgtextools.cpp # <MG/> Mesh Lab: texture tools (tileable, normal from height, colour adjust, patterns, legacy maps)
     mgmeshpaint.cpp # <MG/> Mesh Lab: 3D painting (layers, smart masks, material layers, decals)
+    mgmeshrig.cpp # <MG/> Mesh Lab: rigging (markers, the SL skeleton, automatic weights, the rigged check)
     mgmeshsculpt.cpp # <MG/> Mesh Lab: sculpting brushes, mask, filters, voxel remesh, decimate
     mgmeshtopo.cpp # <MG/> Mesh Lab: remesh, simplify, planar dissolve, tris to quads, LODs
     mgmeshuvproj.cpp # <MG/> Mesh Lab: Quick UV projectors (box, plane, cylinder, sphere), displace from picture
@@ -1073,6 +1074,7 @@ set(viewer_HEADER_FILES
     mgmeshbake.h # <MG/>
     mgtextools.h # <MG/>
     mgmeshpaint.h # <MG/>
+    mgmeshrig.h # <MG/>
     mgmeshsculpt.h # <MG/>
     mgmeshtopo.h # <MG/>
     mgmeshuvproj.h # <MG/>

@@ -8782,4 +8782,13 @@ namespace MGPhoneCreator
         }
         return result;
     }
+
+    std::string bodyWeightSource(MGCreatorDae::File& out)
+    {
+        std::map<std::string, std::array<double, 3>> bones;
+        std::vector<MGCreatorWeights::CollisionVolume> cvs;
+        return myBodyOnSkeleton(out, bones, cvs);
+    }
+
+    LLSD openFile(const std::string& path) { return openPath(path); }
 }
