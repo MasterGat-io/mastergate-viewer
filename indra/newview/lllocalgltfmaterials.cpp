@@ -503,8 +503,8 @@ LLFetchedGLTFMaterial* LLLocalGLTFMaterialMgr::ensureRegistered(const LLUUID& wo
 }
 
 // Mesh Lab rewrites a material's .gltf as values change (several times a second while typing).
-// updateSelf compares asctime() strings, so a second write within the same second was never read:
-// read the file again now, whatever its time says. Returns false when it is not local or failed.
+// read the file again now, whatever its time says, instead of waiting for the update timer
+// (the file time may also not have moved on filesystems with a coarse clock). Returns false when it is not local or failed.
 bool LLLocalGLTFMaterialMgr::reloadNow(const LLUUID& world_id)
 {
     if (world_id.isNull()) return false;

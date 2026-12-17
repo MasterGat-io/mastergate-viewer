@@ -52,7 +52,7 @@ public: /* accessors */
 
 public:
     bool updateSelf();
-    void forgetModified() { mLastModified.clear(); } // <MG/> next updateSelf reads the file whatever its time
+    void forgetModified() { mLastModified = {}; } // <MG/> next updateSelf reads the file whatever its time
 
 private:
     bool loadMaterial();
@@ -107,7 +107,7 @@ public:
     LLUUID       getWorldID(LLUUID tracking_id);
     LLUUID       getWorldIDForFile(const std::string& filename, S32 index); // <MG/> Creator Lab's Look: the material loaded from this file
     LLFetchedGLTFMaterial* ensureRegistered(const LLUUID& world_id);       // <MG/> Mesh Lab: back in the material list (flushed after 30 s unused)
-    bool         reloadNow(const LLUUID& world_id);                        // <MG/> Mesh Lab: read the .gltf again now (its time only counts seconds)
+    bool         reloadNow(const LLUUID& world_id);                        // <MG/> Mesh Lab: read the .gltf again now, without waiting for the timer
     bool         isLocal(LLUUID world_id);
     void         getFilenameAndIndex(LLUUID tracking_id, std::string &filename, S32 &index);
 

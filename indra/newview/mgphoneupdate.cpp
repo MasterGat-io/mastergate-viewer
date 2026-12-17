@@ -164,7 +164,7 @@ namespace
             return;
         }
 
-        LLFILE* out = LLFile::fopen(d->path, "wb");
+        LLFILE* out = LLFile::fopen(d->path, LLFILE_MODE("wb"));
         EVP_MD_CTX* md = EVP_MD_CTX_new();
         bool ok = out && md && EVP_DigestInit_ex(md, EVP_sha256(), nullptr) == 1;
         std::string why = ok ? "" : "could not write the file";
