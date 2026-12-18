@@ -252,8 +252,8 @@ namespace
         s["scale"] = vec(a.getJointScale(av, j));
         s["posed"] = a.isPosingAvatarJoint(av, j);
         s["changed"] = a.hasJointBeenChanged(av, j);
-        s["undo"] = a.canRedoOrUndoJointChange(av, j, true);
-        s["redo"] = a.canRedoOrUndoJointChange(av, j, false);
+        s["undo"] = a.getNextHistoryEntry(av, { &j }, false) != nullptr;
+        s["redo"] = a.getNextHistoryEntry(av, { &j }, true) != nullptr;
         s["mirror"] = j.mirrorJointName();
         return s;
     }
@@ -606,12 +606,12 @@ namespace MGPhonePoser
         }
         if (cmd == "pose_undo")
         {
-            a.undoLastJointChange(av, *j, styleOf(args));
+            a.undoOrRedo(av, { j }, false);   // one step: a mirrored edit is one entry
             return jointState(f, av, *j, frame);
         }
         if (cmd == "pose_redo")
         {
-            a.redoLastJointChange(av, *j, styleOf(args));
+            a.undoOrRedo(av, { j }, true);
             return jointState(f, av, *j, frame);
         }
         if (cmd == "pose_reflect")
@@ -743,6 +743,7 @@ namespace MGPhonePoser
         FSPosingMotion* m = a.mgPosingMotion(av);
         if (!m) return 0;
         S32 n = 0;
+        // written straight to the joint poses, outside beginEdit(): scrubbing is never an undo step
         for (LLSD::map_const_iterator it = pose.beginMap(); it != pose.endMap(); ++it)
         {
             const FSPoserAnimator::FSPoserJoint* pj = a.getPoserJointByName(it->first);
@@ -757,7 +758,7 @@ namespace MGPhonePoser
                 if (!q.isFinite()) continue;
                 q.normalize();
                 // base zeroed: the target is this rotation itself (target = public x base)
-                jp->setPublicRotation(true, false, POSER_CHANGE_DEFAULT, q);
+                jp->setPublicRotation(true, false, q);
                 if (snap) jp->getJointState()->setRotation(q);
             }
             if (v.has("p") && v["p"].size() >= 3)
@@ -768,7 +769,6 @@ namespace MGPhonePoser
                 jp->setPublicPosition(want - base);
                 if (snap) jp->getJointState()->setPosition(want);
             }
-            jp->purgeUndoQueue();   // scrubbing is not an edit: the poser's undo stays the user's own
             ++n;
         }
         return n;
