@@ -250,6 +250,11 @@ namespace
         // neighbours for the smooth brush
         U32 nbObj = 0, nbVer = 0;
         std::vector<std::vector<int>> nb;
+        // the brush's reach: each point's normal and its piece (faces joined by shared points)
+        U32 bpObj = 0, bpVer = 0;
+        std::vector<LLVector3> bpN;
+        std::vector<S32> bpPiece;
+        S32 strokePiece = -1;                  // the piece the stroke started on (-1: any)
     };
     RigUI sRg;
 
@@ -5654,7 +5659,7 @@ namespace
                             btn("", "Size " + std::to_string(ll_round(sRg.rPx)), false, true, "Brush size: [ ] (Shift+[ ] strength)", rc(LLSD().with("radius", sRg.rPx * 1.15f)));
                             btn("", llformat("Strength %d%%", ll_round(sRg.strength * 100.f)), false, true, "Brush strength: Shift+[ ]", rc(LLSD().with("strength", llmin(1.f, sRg.strength + 0.1f))));
                             btn("eye", "", sRg.showWeights, stage >= 2, "Show the bone's weights (W)", rc(LLSD().with("showWeights", !sRg.showWeights)));
-                            btn("", sRg.bone.empty() ? std::string("No bone") : sRg.bone, false, false, "The bone painted: Ctrl+click picks it under the mouse, Shift+click by its shape", nullptr);
+                            btn("", sRg.bone.empty() ? std::string("No bone") : sRg.bone, false, false, "The bone painted: click a joint's ball, Shift+click a bone, or Ctrl+click the mesh (the bone with most weight there)", nullptr);
                         }
                     }
                 }
@@ -6898,7 +6903,7 @@ namespace
                         buttons({ Btn(std::string(sRg.tool == RT_PAINT ? "> " : "") + "Paint (B)", RT_TIPS[RT_PAINT], true, rc(LLSD().with("tool", (S32)RT_PAINT))),
                                   Btn(std::string(sRg.tool == RT_ERASE ? "> " : "") + "Erase (E)", RT_TIPS[RT_ERASE], true, rc(LLSD().with("tool", (S32)RT_ERASE))),
                                   Btn(std::string(sRg.tool == RT_SMOOTH ? "> " : "") + "Smooth (S)", RT_TIPS[RT_SMOOTH], true, rc(LLSD().with("tool", (S32)RT_SMOOTH))) });
-                        label("Bone", sRg.bone.empty() ? std::string("Ctrl+click the mesh") : sRg.bone, C_TXT);
+                        label("Bone", sRg.bone.empty() ? std::string("Click a joint's ball") : sRg.bone, C_TXT);
                         num1("Brush size (pixels)", "rg_r", sRg.rPx, 1.f, 4.f, 400.f, true, set("radius"));
                         num1("Brush strength", "rg_s", sRg.strength, 0.02f, 0.01f, 1.f, false, set("strength"));
                         toggle("Show weights (W)", sRg.showWeights, "The selected bone's weights as colours: blue none, red all", rc(LLSD().with("showWeights", !sRg.showWeights)));
@@ -8662,7 +8667,7 @@ namespace
             {"Upload these LODs", "the uploader gets name_LOD2.dae ... name_PHYS.dae next to the mesh"}, {"Right-click", "every Optimize tool"} };
         static const KL rig = { {"1 2 3 4 5", "the steps: markers, fit, bind, test, fix"}, {"N", "the next marker to place"},
             {"M J B E S", "tools: markers, joints, paint, erase, smooth weights"}, {"Click / Shift+click", "select a marker or bone / add more (they move together)"},
-            {"Ctrl+click", "pick the bone with most weight there"}, {"Shift+click (brushes)", "pick a bone by its shape"},
+            {"Ctrl+click", "pick the bone with most weight there"}, {"Shift+click (brushes)", "pick a bone by its shape"}, {"Click a joint ball (brushes)", "pick its bone"},
             {"[ ]  /  Shift+[ ]", "brush size / strength"}, {"W", "show the selected bone's weights"}, {"T / Esc", "test on your avatar / end the test, the pose, the selection"},
             {"Gizmo", "arrows: along an axis, squares: in a plane, middle: free, rings: turn; Shift fine, Ctrl snap"}, {"P / A / C", "pose (the mesh bends) / all bones / move the joints below too"},
             {"Right-click", "the steps, the tools, the test motions"} };
@@ -18687,16 +18692,55 @@ namespace
         if (sRg.bone.empty() || std::find(r->skin.joints.begin(), r->skin.joints.end(), sRg.bone) == r->skin.joints.end()) sRg.bone = "mChest";
         rigWeightsDirty();
         sRg.tool = RT_PAINT;
-        std::string h = "Bound: " + std::to_string(r->skin.joints.size()) + " bones. Test it on your avatar, then fix with the weight brushes (Ctrl+click picks a bone).";
+        std::string h = "Bound: " + std::to_string(r->skin.joints.size()) + " bones. Test it on your avatar, then fix with the weight brushes (click a joint's ball to pick its bone).";
         for (const auto& n : r->notes) h += " " + n;
         sL.hint = h;
         changed();
     }
 
-    // a dab of the weight brush around an agent point
+    // per point: its normal (object space) and its piece, for the brush's reach
+    void rigBrushPieces(const Obj& o)
+    {
+        if (sRg.bpObj == o.id && sRg.bpVer == o.ver && sRg.bpN.size() == o.mesh.p.size()) return;
+        sRg.bpObj = o.id;
+        sRg.bpVer = o.ver;
+        const size_t n = o.mesh.p.size();
+        sRg.bpN.assign(n, LLVector3::zero);
+        std::vector<S32> up(n);
+        for (size_t i = 0; i < n; ++i) up[i] = (S32)i;
+        std::function<S32(S32)> root = [&](S32 a) { while (up[(size_t)a] != a) { up[(size_t)a] = up[(size_t)up[(size_t)a]]; a = up[(size_t)a]; } return a; };
+        for (size_t fi = 0; fi < o.mesh.f.size(); ++fi)
+        {
+            const auto& f = o.mesh.f[fi];
+            if (f.v.empty()) continue;
+            const V3 fn = o.mesh.faceNormal((int)fi);
+            const LLVector3 nn((F32)fn.x, (F32)fn.y, (F32)fn.z);
+            for (int v : f.v)
+            {
+                if (v < 0 || (size_t)v >= n) continue;
+                sRg.bpN[(size_t)v] += nn;
+                const S32 a = root(v), b = root(f.v[0]);
+                if (a != b) up[(size_t)a] = b;
+            }
+        }
+        sRg.bpPiece.assign(n, -1);
+        for (size_t i = 0; i < n; ++i) { sRg.bpPiece[i] = root((S32)i); sRg.bpN[i].normVec(); }
+    }
+    S32 rigPieceOfFace(const Obj& o, S32 face)
+    {
+        if (face < 0 || (size_t)face >= o.mesh.f.size() || o.mesh.f[(size_t)face].v.empty()) return -1;
+        rigBrushPieces(o);
+        const int v = o.mesh.f[(size_t)face].v[0];
+        return v >= 0 && (size_t)v < sRg.bpPiece.size() ? sRg.bpPiece[(size_t)v] : -1;
+    }
+
+    // a dab of the weight brush around an agent point: only the points facing you, on the piece the
+    // stroke started on (a ball through the body would also paint the back, the inner arm, the skirt)
     void rigDab(Obj& o, RigObj& r, const LLVector3& at, F32 radius)
     {
         if (sRg.bone.empty() || r.stage < 2) return;
+        rigBrushPieces(o);
+        const LLVector3 eye = LLViewerCamera::getInstance()->getOrigin();
         const S32 j = MR::jointIndex(r.skin, sRg.bone, MR::translate(V3()));
         MR::setBinds(r.skin, rigSkel(), r.joints);
         if (sRg.tool == RT_SMOOTH && (sRg.nbObj != o.id || sRg.nbVer != o.ver || sRg.nb.size() != o.mesh.p.size()))
@@ -18720,6 +18764,8 @@ namespace
         {
             const F32 d2 = (W[v] - at).lengthSquared();
             if (d2 > r2) continue;
+            if (sRg.strokePiece >= 0 && v < sRg.bpPiece.size() && sRg.bpPiece[v] != sRg.strokePiece) continue;
+            if (v < sRg.bpN.size() && (sRg.bpN[v] * o.rot) * (eye - W[v]) < 0.f) continue;
             const F32 t = 1.f - sqrtf(d2) / radius;
             const F32 f = t * t * (3.f - 2.f * t) * sRg.strength;
             F32 cur = 0.f;
@@ -19127,6 +19173,9 @@ namespace
             LLColor4 base = act ? LLColor4(1.f, 0.82f, 0.35f, 1.f) : (sel ? LLColor4(1.f, 0.6f, 0.2f, 1.f)
                           : (left ? LLColor4(0.35f, 0.78f, 1.f, 1.f) : (right ? LLColor4(1.f, 0.62f, 0.38f, 1.f) : LLColor4(0.78f, 0.82f, 0.9f, 1.f))));
             if (hov && !act) base = base * 0.6f + LLColor4(1.f, 1.f, 1.f, 1.f) * 0.4f;
+            // the brushes: the other bones faint, so the weight colours under them read
+            const bool faint = (sRg.tool == RT_PAINT || sRg.tool == RT_ERASE || sRg.tool == RT_SMOOTH) && !act && !hov && sRg.showWeights;
+            const F32 fill = act || sel ? 0.75f : (faint ? 0.14f : 0.45f);
             // the eight faces, lit by how much they face you
             for (int k = 0; k < 4; ++k)
             {
@@ -19142,10 +19191,10 @@ namespace
                     const F32 lit = 0.35f + 0.65f * f;
                     const LLCoordGL& A = end ? T : H;
                     gl_triangle_2d(A.mX, A.mY, R[k].mX, R[k].mY, R[k2].mX, R[k2].mY,
-                                   LLColor4(base.mV[0] * lit, base.mV[1] * lit, base.mV[2] * lit, act || sel ? 0.75f : 0.45f), TRUE);
+                                   LLColor4(base.mV[0] * lit, base.mV[1] * lit, base.mV[2] * lit, fill), TRUE);
                 }
             }
-            const LLColor4 edge = act ? LLColor4(1.f, 1.f, 1.f, 1.f) : LLColor4(base.mV[0], base.mV[1], base.mV[2], 0.95f);
+            const LLColor4 edge = act ? LLColor4(1.f, 1.f, 1.f, 1.f) : LLColor4(base.mV[0], base.mV[1], base.mV[2], faint ? 0.5f : 0.95f);
             for (int k = 0; k < 4; ++k)
             {
                 gl_line_2d(H.mX, H.mY, R[k].mX, R[k].mY, edge);
@@ -19286,10 +19335,14 @@ namespace
             // hover: the gizmo, a bone, a marker
             rigGizBuild(*o, rc);
             sGz.hover = rigGizPart(x, y);
-            const std::string hb = rc.stage >= 1 && !sRg.test ? rigBoneAt(*o, rc, x, y) : std::string();
+            bool hbJoint = false;
+            std::string hb = rc.stage >= 1 && !sRg.test ? rigBoneAt(*o, rc, x, y, &hbJoint) : std::string();
+            // the brushes paint where the mouse is: a bone lights up only where a click picks it
+            const bool brush = sRg.tool == RT_PAINT || sRg.tool == RT_ERASE || sRg.tool == RT_SMOOTH;
+            if (brush && !hbJoint && !(mask & MASK_SHIFT)) hb.clear();
             if (hb != sRg.hoverBone) { sRg.hoverBone = hb; changed(); }
             if (sGz.hover) { gViewerWindow->setCursor(UI_CURSOR_TOOLTRANSLATE); return true; }
-            if (!hb.empty() && sRg.tool == RT_JOINT) { gViewerWindow->setCursor(UI_CURSOR_HAND); return true; }
+            if (!hb.empty() && (sRg.tool == RT_JOINT || brush)) { gViewerWindow->setCursor(UI_CURSOR_HAND); return true; }
             if (sRg.over) gViewerWindow->setCursor(UI_CURSOR_CROSS);
             return false;
         }
@@ -19382,17 +19435,19 @@ namespace
             if (!shift && !sRg.sel.empty()) { sRg.sel.clear(); changed(); }
             return false;
         }
-        // the weight brushes: Shift+click picks a bone by its shape instead of painting
-        if (shift && rc.stage >= 1)
+        // the weight brushes: a click on a joint's ball picks its bone; Shift+click picks a bone by its shape
+        if (rc.stage >= 1)
         {
-            const std::string b = rigBoneAt(*o, rc, x, y);
-            if (!b.empty()) { sRg.bone = b; sRg.sel = { b }; rigWeightsDirty(); sL.hint = "Bone: " + b; changed(); return true; }
+            bool onJoint = false;
+            const std::string b = rigBoneAt(*o, rc, x, y, &onJoint);
+            if (!b.empty() && (shift || onJoint)) { sRg.bone = b; sRg.sel = { b }; rigWeightsDirty(); sL.hint = "Bone: " + b; changed(); return true; }
         }
         if (rc.stage < 2 || !sRg.over || sRg.bone.empty()) return false;
         if (sRg.test || sRg.posing) { sL.hint = "Stop the test / pose first: the brushes paint the mesh as it rests (Esc)."; changed(); return true; }
         pushUndo();
         rigEdit(*o);
         sRg.stroke = std::const_pointer_cast<RigObj>(o->rig);
+        sRg.strokePiece = rigPieceOfFace(*o, h.face);
         sRg.drag = 3;
         rigDab(*o, *sRg.stroke, h.pos, llmax(sRg.rPx * sRg.mpp, 1e-4f));
         changed();
@@ -20089,7 +20144,7 @@ namespace
         if (o->rig->stage == 0) return "Drag each marker onto its joint (N: the next one), front view (Numpad 1) then side (Numpad 3); the box shows where it goes. Then 2 Fit.";
         if (o->rig->stage == 1) return "Skeleton fitted: J, then click a bone (Shift: several) and drag its ball or the gizmo (R turns, C takes the bones below). 3 Bind gives the weights.";
         if (sRg.test) return "Testing on your avatar: right-click picks a motion. Look from every side; Esc ends the test.";
-        return "B paint  E erase  S smooth the weight of the bone shown (Ctrl+click picks one)  [ ] size  W weights  T test on your avatar";
+        return "B paint  E erase  S smooth the bone shown (click a joint ball picks one; only what faces you)  [ ] size  W weights  T test on your avatar";
     }
 
     // Claude: the Rig workspace (positions in scene axes)
