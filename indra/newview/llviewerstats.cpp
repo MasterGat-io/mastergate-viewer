@@ -51,6 +51,8 @@
 #include "llfloatertools.h"
 #include "lldebugview.h"
 #include "llfasttimerview.h"
+#include "llgamecontrol.h"
+#include "llviewerjoystick.h"
 #include "llviewerregion.h"
 #include "llvoavatar.h"
 #include "llvoavatarself.h"
@@ -796,6 +798,17 @@ void send_viewer_stats(bool include_preferences)
 
     system["shader_level"] = shader_level;
 
+    LLSD game_control = LLGameControl::getSessionStatsAsLLSD();
+    if (game_control["devices"].size() > 0)
+    {
+        body["game_control"] = game_control;
+    }
+    LLSD ndof = LLViewerJoystick::instance().getSessionStatsAsLLSD();
+    if (ndof["devices"].size() > 0)
+    {
+        body["3DConnexion"] = ndof;
+    }
+
     LLSD &download = body["downloads"];
 
     download["world_kbytes"] = F64Kilobytes(gTotalWorldData).value();
@@ -945,7 +958,15 @@ void send_viewer_stats(bool include_preferences)
     if (include_preferences)
     {
         bool diffs_only = true; // only log preferences that differ from default
-        body["preferences"]["settings"] = gSavedSettings.asLLSD(diffs_only);
+        LLSD settings = gSavedSettings.asLLSD(diffs_only);
+        // The GameControl setting is large (several KB of mostly default
+        // mappings) and pushes the stats payload past what the server can
+        // log intact, so leave it out.
+        if (settings.has("GameControl"))
+        {
+            settings.erase("GameControl");
+        }
+        body["preferences"]["settings"] = settings;
         body["preferences"]["settings_per_account"] = gSavedPerAccountSettings.asLLSD(diffs_only);
     }
 

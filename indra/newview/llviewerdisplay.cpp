@@ -298,7 +298,12 @@ void display_stats()
     }
 }
 
-static void update_tp_display(bool minimized)
+// <Kitely> It's possible for this function to be called while the viewer is showing the login
+// screen. In that case, make sure not to show or hide the teleport screen, because the login
+// screen takes precedence.
+//static void update_tp_display(bool minimized)
+static void update_tp_display(bool minimized, bool logging_in = false)
+// </Kitely>
 {
     static LLCachedControl<F32> teleport_arrival_delay(gSavedSettings, "TeleportArrivalDelay");
     static LLCachedControl<F32> teleport_local_delay(gSavedSettings, "TeleportLocalDelay");
@@ -327,7 +332,10 @@ static void update_tp_display(bool minimized)
 
     // Make sure the TP progress panel gets hidden in case the viewer window
     // is minimized *during* a TP. HB
-    if (minimized)
+    // <Kitely>
+    //if (minimized)
+    if (minimized && !logging_in)
+    // </Kitely>
     {
         gViewerWindow->setShowProgress(false, false);
     }
@@ -476,7 +484,13 @@ static void update_tp_display(bool minimized)
 
         case LLAgent::TELEPORT_NONE:
             // No teleport in progress
-            gViewerWindow->setShowProgress(false, false);
+            // <Kitely>
+            //gViewerWindow->setShowProgress(false, false);
+            if (!logging_in)
+            {
+                gViewerWindow->setShowProgress(false, false);
+            }
+            // </Kitely>
             gTeleportDisplay = false;
     }
 }
@@ -633,6 +647,22 @@ void display(bool rebuild, F32 zoom_factor, int subfield, bool for_snapshot)
     if (LLStartUp::getStartupState() < STATE_STARTED)
     // </FS:Ansariel>
     {
+        // <Kitely> A region may teleport the avatar before the login finishes.
+        // Make sure to advance that teleport now, even though the teleport screen isn't visible.
+        // Otherwise we'll try to advance the teleport only once the login finishes. But by then,
+        // the viewer gives up on the teleport. That's because the viewer has a wrong and inflated
+        // count of how long the teleport took. Normally the teleport timer is reset to 0 when a
+        // teleport starts. But that doesn't happen for a teleport that starts during login. So the
+        // timer still counts from when the viewer started. That inflates the count of how long the
+        // teleport took by quite a bit, which makes it very likely that the viewer will think that
+        // the teleport took too long. If that happens then it has negative consequences: the
+        // viewer never records the arrival, and the teleport history misses the new region. We
+        // avoid that by advancing the teleport now.
+        if (gTeleportDisplay)
+        {
+            update_tp_display(true, true);
+        }
+        // </Kitely>
         LLAppViewer::instance()->pingMainloopTimeout("Display:Startup");
         display_startup();
         return;
@@ -2006,13 +2036,15 @@ void render_ui_2d()
         S32 width = gViewerWindow->getWindowWidthScaled();
         S32 height = gViewerWindow->getWindowHeightScaled();
         gGL.getTexUnit(0)->bind(&gPipeline.mUIScreen);
+        gUIProgram.bind();
         gGL.begin(LLRender::TRIANGLE_STRIP);
         gGL.color4f(1.f,1.f,1.f,1.f);
-        gGL.texCoord2f(0.f, 0.f);                 gGL.vertex2i(0, 0);
-        gGL.texCoord2f((F32)width, 0.f);          gGL.vertex2i(width, 0);
-        gGL.texCoord2f(0.f, (F32)height);         gGL.vertex2i(0, height);
-        gGL.texCoord2f((F32)width, (F32)height);  gGL.vertex2i(width, height);
+        gGL.texCoord2f(0.f, 0.f);         gGL.vertex2i(0, 0);
+        gGL.texCoord2f(1.f, 0.f);         gGL.vertex2i(width, 0);
+        gGL.texCoord2f(0.f, 1.f);         gGL.vertex2i(0, height);
+        gGL.texCoord2f(1.f, 1.f);         gGL.vertex2i(width, height);
         gGL.end();
+        gUIProgram.unbind();
     }
     else
     {

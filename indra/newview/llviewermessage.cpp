@@ -66,6 +66,7 @@
 #include "llfloaterpreference.h"
 #include "llfloatersidepanelcontainer.h"
 #include "llfloatersnapshot.h"
+#include "llgamecontrol.h"
 #include "llhudeffecttrail.h"
 #include "llhudmanager.h"
 #include "llimprocessing.h"
@@ -2591,24 +2592,38 @@ void send_do_not_disturb_message (LLMessageSystem* msg, const LLUUID& from_id, c
 {
     if (gAgent.isDoNotDisturb())
     {
-        std::string my_name;
-        LLAgentUI::buildFullname(my_name);
         // <FS> FS autoresponse feature
-        // std::string response = gSavedPerAccountSettings.getString("DoNotDisturbModeResponse");
-        std::string response = LLIMProcessing::getAutoresponseTextForAvatar(from_id, true, false, false, false, false, false);
+        //std::string my_name;
+        //LLAgentUI::buildFullname(my_name);
+        //std::string response = gSavedPerAccountSettings.getString("DoNotDisturbModeResponse");
+        //pack_instant_message(
+        //    msg,
+        //    gAgent.getID(),
+        //    false,
+        //    gAgent.getSessionID(),
+        //    from_id,
+        //    my_name,
+        //    response,
+        //    IM_ONLINE,
+        //    IM_DO_NOT_DISTURB_AUTO_RESPONSE,
+        //    session_id);
+        //gAgent.sendReliableMessage();
+
+        LLAvatarNameCache::get(from_id, [=](const LLUUID& from_id, const LLAvatarName& avatar_name)
+            {
+                LLIMProcessing::sendAutoresponseTextForAvatar(from_id,
+                    avatar_name,
+                    session_id,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false);
+            }
+        );
         // </FS>
-        pack_instant_message(
-            msg,
-            gAgent.getID(),
-            false,
-            gAgent.getSessionID(),
-            from_id,
-            my_name,
-            response,
-            IM_ONLINE,
-            IM_DO_NOT_DISTURB_AUTO_RESPONSE,
-            session_id);
-        gAgent.sendReliableMessage();
     }
 }
 
@@ -3684,6 +3699,25 @@ void process_teleport_finish(LLMessageSystem* msg, void**)
         {
             // Race condition? Make sure all variables are set correctly for teleport to work
             LL_WARNS("Teleport","Messaging") << "Teleport 'finish' message without 'start'. Setting state to TELEPORT_REQUESTED" << LL_ENDL;
+            // <Kitely> When a teleport fails, the viewer remembers the failed request. From
+            // then on, until the next time that the user starts a teleport, the viewer ignores all
+            // teleport messages. This behavior is meant to ignore late-arriving messages from the
+            // failed teleport. But there's a problem: the server can also teleport the avatar, for
+            // example using llTeleportAgent. Since the user didn't start that teleport, the viewer
+            // thinks that the new teleport's messages still belong to the old failed teleport, so
+            // it ignores them. This doesn't actually prevent the teleport, because the code below
+            // connects to the new region anyway. But the viewer treats the arrival like a region
+            // crossing instead of a teleport, so the new region doesn't get into the teleport
+            // history.
+            //
+            // That's a mistake: a TeleportFinish should never be ignored, because it means that the
+            // server has *already* moved the avatar. So we forget about the failed request, and we
+            // handle this like a normal teleport. We also restart the teleport timer, because it's
+            // still counting from the failed teleport, so if we didn't restart it then it would
+            // look like the *new* teleport has timed out.
+            gAgent.clearTeleportRequest();
+            gTeleportDisplayTimer.reset();
+            // </Kitely>
             gTeleportDisplay = true;
             LLViewerMessage::getInstance()->mTeleportStartedSignal();
             gAgent.setTeleportState(LLAgent::TELEPORT_REQUESTED);
@@ -4202,8 +4236,8 @@ void process_crossed_region(LLMessageSystem* msg, void**)
 }
 
 
-// sends an AgentUpdate message to the server... or not:
-// only when force_send is 'true' OR
+// sends an AgentUpdate message to the server... or not
+// e.g. only when force_send is 'true' OR
 // something changed AND the update is not being throttled
 void send_agent_update(bool force_send, bool send_reliable)
 {
@@ -4275,8 +4309,6 @@ void send_agent_update(bool force_send, bool send_reliable)
         return;
     }
 
-    bool send_update = force_send || sec_since_last_send > MAX_AGENT_UPDATE_PERIOD;
-
     LLVector3 camera_pos_agent = gAgentCamera.getCameraPositionAgent(); // local to avatar's region
     LLVector3 camera_at = LLViewerCamera::getInstance()->getAtAxis();
     LLQuaternion body_rotation = gAgent.getFrameAgent().getQuaternion();
@@ -4293,6 +4325,7 @@ void send_agent_update(bool force_send, bool send_reliable)
         flags |= AU_FLAGS_CLIENT_AUTOPILOT;
     }
 
+    bool send_update = force_send || sec_since_last_send > MAX_AGENT_UPDATE_PERIOD;
     if (!send_update)
     {
         // check to see if anything changed
@@ -5172,6 +5205,11 @@ void process_sim_stats(LLMessageSystem *msg, void **user_data)
         if (measurementp )
         {
             measurementp->sample(stat_value);
+            if (stat_id == LL_SIM_STAT_FPS)
+            {
+                // let GameControlData's outgoing throttle track the sim's actual rate
+                LLGameControl::setServerFrameRate(stat_value);
+            }
 
             // <FS:Ansariel> Report script count changes
             if ((ESimStatID)stat_id == LL_SIM_STAT_NUMSCRIPTSACTIVE)
@@ -5539,6 +5577,10 @@ void process_clear_follow_cam_properties(LLMessageSystem *mesgsys, void **user_d
     mesgsys->getUUIDFast(_PREHASH_ObjectData, _PREHASH_ObjectID, source_id);
 
     LLFollowCamMgr::getInstance()->removeFollowCamParams(source_id);
+    if (!LLFollowCamMgr::getInstance()->getActiveFollowCamParams())
+    {
+        gAgentCamera.notifyFollowCamParamsCleared();
+    }
 }
 
 void process_set_follow_cam_properties(LLMessageSystem *mesgsys, void **user_data)
@@ -5608,6 +5650,10 @@ void process_set_follow_cam_properties(LLMessageSystem *mesgsys, void **user_dat
         case FOLLOWCAM_ACTIVE:
             //if 1, set using followcam,.
             LLFollowCamMgr::getInstance()->setCameraActive(source_id, value != 0.f);
+            if (value == 0.f && !LLFollowCamMgr::getInstance()->getActiveFollowCamParams())
+            {
+                gAgentCamera.notifyFollowCamParamsCleared();
+            }
             break;
         case FOLLOWCAM_POSITION_X:
             settingPosition = true;
@@ -5804,8 +5850,11 @@ void process_money_balance_reply( LLMessageSystem* msg, void** )
         gStatusBar->setLandCommitted(committed);
     }
 
-    if (desc.empty()
-        || !gSavedSettings.getBOOL("NotifyMoneyChange"))
+    // <FS:Trish> FIRE-36400: Track L$ change even with notifications off
+    //if (desc.empty()
+    //    || !gSavedSettings.getBOOL("NotifyMoneyChange"))
+    if (desc.empty())
+    // </FS:Trish>
     {
         // ...nothing to display
         return;
@@ -5835,7 +5884,10 @@ void process_money_balance_reply( LLMessageSystem* msg, void** )
         // ...message has extended info for localization
         process_money_balance_reply_extended(msg);
     }
-    else
+    // <FS:Trish> FIRE-36400: Notification check moved here
+    //else
+    else if (gSavedSettings.getBOOL("NotifyMoneyChange"))
+    // </FS:Trish>
     {
         // Only old dev grids will not supply the TransactionInfo block,
         // so we can just use the hard-coded English string.
@@ -6036,6 +6088,22 @@ static void process_money_balance_reply_extended(LLMessageSystem* msg)
 
     bool you_paid_someone = (source_id == gAgentID);
     std::string gift_suffix = (transaction_type == TRANS_GIFT ? "_gift" : "");
+
+    // <FS:Trish> FIRE-36400: Track payments before the notification settings can return early
+    FSMoneyTracker* tipTracker = LLFloaterReg::getTypedInstance<FSMoneyTracker>("money_tracker");
+    if (success && ((tipTracker->isShown() || tipTracker->isMinimized()) || gSavedSettings.getBOOL("FSAlwaysTrackPayments")))
+    {
+        tipTracker->addPayment(you_paid_someone ? dest_id : source_id,
+                               you_paid_someone ? is_dest_group : is_source_group,
+                               amount, !you_paid_someone);
+    }
+
+    if (!gSavedSettings.getBOOL("NotifyMoneyChange"))
+    {
+        return;
+    }
+    // </FS:Trish>
+
     if (you_paid_someone)
     {
         if(!gSavedSettings.getBOOL("NotifyMoneySpend"))
@@ -6202,14 +6270,6 @@ static void process_money_balance_reply_extended(LLMessageSystem* msg)
 
     payload["payment_is_group"] = is_name_group;
     payload["payment_message"] = message_notification_well;
-
-    // <FS:Ansariel> TipTracker Support
-    FSMoneyTracker* tipTracker = LLFloaterReg::getTypedInstance<FSMoneyTracker>("money_tracker");
-    if (success && ((tipTracker->isShown() || tipTracker->isMinimized()) || gSavedSettings.getBOOL("FSAlwaysTrackPayments")))
-    {
-        tipTracker->addPayment(name_id, is_name_group, amount, !you_paid_someone);
-    }
-    // </FS:Ansariel>>
 
     // Despite using SLURLs, wait until the name is available before
     // showing the notification, otherwise the UI layout is strange and
@@ -7974,7 +8034,7 @@ void process_teleport_local(LLMessageSystem *msg,void**)
     gAgent.setPositionAgent(pos);
     gAgentCamera.slamLookAt(look_at);
 
-    if ( !(gAgent.getTeleportKeepsLookAt() && LLViewerJoystick::getInstance()->getOverrideCamera()) && gSavedSettings.getBOOL("FSResetCameraOnTP") )
+    if ( !(gAgent.getTeleportKeepsLookAt() && gAgent.isCameraExternallyDriven()) && gSavedSettings.getBOOL("FSResetCameraOnTP") )
     {
         gAgentCamera.resetView(true, true);
     }
