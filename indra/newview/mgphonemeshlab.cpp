@@ -183,7 +183,28 @@ namespace
         mutable std::vector<MGMesh::V3> bindPos;      // the points (rig space) and triangles the weights were carried with
         mutable std::vector<MGMesh::Rig::Tri> bindTris;
         mutable U32 ver = 0;                          // the object version the weights match
+        // a character: the body owns the skeleton; each part (hair, eyes, clothes, props) shares it,
+        // keeps its own place in the scene and takes its weights by its role
+        S32 role = 0;                  // ROLE_*: the body, or how a part follows it
+        U32 owner = 0;                 // a part: its body's object id (0: it is a body)
+        std::string partBone;          // rigid / not rigged: the bone it follows; soft: its anchor ("": a guess)
+        F32 stiff = 0.5f;              // soft parts: 0 loose (follows the limbs) .. 1 stiff (one with its anchor)
+        std::string group;             // the upload group it goes in ("": with the body)
+        std::string attach;            // not rigged: the attachment point ("": from its bone)
+        U32 proxy = 0;                 // skin / soft: the part whose weights it copies (0: the body's)
+        std::string ownerName, proxyName;   // a project being read: resolved once every object is in
     };
+    enum { ROLE_BODY = 0, ROLE_SKIN, ROLE_SOFT, ROLE_RIGID, ROLE_STATIC, ROLE_OWN, ROLE_COUNT };
+    const char* ROLE_IDS[ROLE_COUNT] = { "body", "skin", "soft", "rigid", "static", "own" };
+    const char* ROLE_NAMES[ROLE_COUNT] = { "Body", "Follows the skin", "Soft (hair, cloth)", "Rigid (one bone)", "Not rigged (attached)", "Own weights" };
+    const char* ROLE_TIPS[ROLE_COUNT] = {
+        "The character's body: its markers and skeleton are the ones every part uses.",
+        "Clothes, shoes, skin layers: each point takes the weights of the body's surface under it.",
+        "Hair, skirts, capes: the body's weights, kept near one anchor bone and smoothed so it does not tear.",
+        "Eyes, teeth, hats, rings, armour plates: all of it on one bone.",
+        "Props and jewellery that need no rig: uploaded apart, worn on an attachment point.",
+        "Weights painted or imported by hand: kept as they are when the body is bound again." };
+    S32 roleFromId(const std::string& id) { for (S32 i = 0; i < ROLE_COUNT; ++i) if (id == ROLE_IDS[i]) return i; return -1; }
 
     enum { RT_MARKER = 0, RT_JOINT, RT_PAINT, RT_ERASE, RT_SMOOTH, RT_COUNT };
     const char* RT_NAMES[RT_COUNT] = { "Markers", "Joints", "Paint", "Erase", "Smooth" };
@@ -241,8 +262,9 @@ namespace
         bool test = false;
         LLUUID anim;
         std::string animName;
-        U32 posedObj = 0;
-        std::vector<LLVector3> posed;
+        U32 posedObj = 0;                      // the character (its body) the posed points belong to
+        std::map<U32, std::vector<LLVector3>> posed;   // per object of the character: its posed points (agent)
+        U32 selBody = 0;                       // the character of the active object
         // the weight view's cache
         const RigObj* wvRig = nullptr;
         std::string wvBone;
@@ -1769,6 +1791,12 @@ namespace
     void rigExport(Obj& o, bool upload);
     std::string rigToText(const RigObj& r);
     std::shared_ptr<RigObj> rigFromText(const std::string& t, const Obj& o);
+    void rigResolveNames();
+    S32 rigRoleGuess(const std::string& name);
+    Obj* rigBodyOf(Obj* o);
+    const Obj* rigBodyOf(const Obj* o);
+    std::vector<Obj*> rigMembers(Obj& body);
+    std::string rigDominantBone(const MR::Skin& s);
     std::vector<std::string> rigAnimList();
     void setWorkspace(S32 ws);
 
@@ -6855,6 +6883,16 @@ namespace
                         }
                         buttons(bt);
                         buttons({ Btn("Start rigging", std::string("Markers for a ") + MR::bodyDef(sRg.body).name + ", from a first guess", true, rc(LLSD().with("op", "start"))) });
+                        // or a part of a character already in the scene (hair, eyes, clothes, a prop)
+                        std::vector<Btn> jb;
+                        for (const auto& x : sL.objs)
+                        {
+                            if (&x == o || !x.rig || x.rig->owner) continue;
+                            jb.push_back(Btn("Part of " + x.name, "Use " + x.name + "'s skeleton: " + o->name + " takes its weights by its role (" + ROLE_NAMES[rigRoleGuess(o->name)] + " guessed from its name)", true,
+                                             rc(LLSD().with("op", "join").with("body", x.name))));
+                            if (jb.size() == 2) { buttons(jb); jb.clear(); }
+                        }
+                        buttons(jb);
                     }
                     else
                     {
@@ -6886,6 +6924,44 @@ namespace
                     auto rc = [](const LLSD& a) { return std::function<void(MASK)>([a](MASK) { MGPhoneMeshLab::runCommand("mlab_rig", a); }); };
                     auto set = [](const char* k) { return std::function<void(F32, bool)>([k](F32 v, bool) { MGPhoneMeshLab::runCommand("mlab_rig", LLSD().with(k, v)); }); };
                     const RigObj* rg = o->rig.get();
+                    // the character: the body and its parts, one skeleton
+                    if (section("rig_parts", "Character & parts", "rig"))
+                    {
+                        const Obj* bo = rigBodyOf(o);
+                        if (visible(y, y - 28)) text(bo != o ? o->name + " is a part of " + bo->name + ": it uses the body's skeleton and is bound, tested and uploaded with it."
+                                                             : "A character: this body and its parts (hair, eyes, clothes, props), one skeleton bound and tested together.", L, y - 12, C_DIM, LLFontGL::LEFT, CW);
+                        y -= 30;
+                        for (const Obj* m : rigMembers(*const_cast<Obj*>(bo)))
+                        {
+                            const RigObj& mr = *m->rig;
+                            std::string nm = std::string(m == o ? "> " : "") + m->name + "  (" + ROLE_NAMES[llclamp(mr.role, 0, ROLE_COUNT - 1)];
+                            if ((mr.role == ROLE_RIGID || mr.role == ROLE_STATIC) && mr.stage >= 2) nm += ", " + rigDominantBone(mr.skin);
+                            nm += mr.stage >= 2 ? ")" : ", not bound)";
+                            buttons({ Btn(nm, m == o ? "The one selected" : "Select it", m != o, rc(LLSD().with("op", "select").with("name", m->name))) });
+                        }
+                        if (bo != o)
+                        {
+                            // how this part follows the body
+                            std::vector<Btn> row;
+                            for (S32 i = ROLE_SKIN; i < ROLE_COUNT; ++i)
+                            {
+                                row.push_back(Btn(std::string(rg->role == i ? "> " : "") + ROLE_NAMES[i], ROLE_TIPS[i], rg->role != i, rc(LLSD().with("role", ROLE_IDS[i]))));
+                                if (row.size() == 2) { buttons(row); row.clear(); }
+                            }
+                            buttons(row);
+                            if (rg->role == ROLE_SOFT) num1("Stiffness", "rg_st", rg->stiff, 0.05f, 0.f, 1.f, false, set("stiff"));
+                            if (rg->role == ROLE_RIGID || rg->role == ROLE_STATIC || rg->role == ROLE_SOFT)
+                                label(rg->role == ROLE_SOFT ? "Anchor bone" : "Bone", rg->partBone.empty() ? std::string("a guess (click a joint ball, then Use this bone)") : rg->partBone, C_TXT);
+                            if (rg->role == ROLE_STATIC) label("Worn on", rg->attach.empty() ? std::string("(after binding)") : rg->attach, C_TXT);
+                            if (rg->role == ROLE_RIGID || rg->role == ROLE_STATIC || rg->role == ROLE_SOFT)
+                                buttons({ Btn("Use this bone", sRg.bone.empty() ? std::string("Pick a bone first: click a joint's ball") : "Make " + sRg.bone + " its bone", !sRg.bone.empty() && sRg.bone != rg->partBone, rc(LLSD().with("partBone", sRg.bone))),
+                                          Btn("Guess it", "Its bone from where it sits on the body", !rg->partBone.empty(), rc(LLSD().with("partBone", ""))) });
+                            buttons({ Btn("Weight it again", "Its weights again from the body, by its role", rg->stage >= 2 || bo->rig->stage >= 2, rc(LLSD().with("op", "part_bind"))),
+                                      Btn("Leave the character", "It keeps its weights and stands on its own", true, rc(LLSD().with("op", "leave"))) });
+                        }
+                        else
+                            buttons({ Btn("Add every other object", "Every other visible object becomes a part (its role guessed from its name: hair soft, eyes rigid, clothes follow the skin)", true, rc(LLSD().with("op", "join_all"))) });
+                    }
                     if (rg->stage >= 1 && section("rig_joints", "Joints & pose", "rig"))
                     {
                         if (visible(y, y - 28)) text(sRg.posing ? "Pose: drag a ring to turn the bone, the mesh bends (a preview, nothing changes)"
@@ -9430,6 +9506,7 @@ namespace
             sL.objs.push_back(o);
             touch(sL.objs.back());
         }
+        rigResolveNames();   // a character's parts find their body
         for (auto& x : sL.objs) if (hasStack(x)) stackEval(x);   // parametric parts and modifier stacks made again
         sL.active = sL.objs.empty() ? -1 : 0;
         sL.edit = false;
@@ -18295,11 +18372,74 @@ namespace
         for (const auto& f : m.f) { mix(f.v.size()); for (int v : f.v) mix((U64)(U32)v); }
         return h;
     }
+    // ---- characters: a body and its parts
+    Obj* rigFind(U32 id)
+    {
+        if (!id) return nullptr;
+        for (auto& x : sL.objs) if (x.id == id) return &x;
+        return nullptr;
+    }
+    // the body a part belongs to (the object itself when it is not a part, or its body is gone)
+    Obj* rigBodyOf(Obj* o)
+    {
+        if (!o || !o->rig || !o->rig->owner) return o;
+        Obj* b = rigFind(o->rig->owner);
+        return b && b != o && b->rig && !b->rig->owner ? b : o;
+    }
+    const Obj* rigBodyOf(const Obj* o) { return rigBodyOf(const_cast<Obj*>(o)); }
+    bool rigIsPart(const Obj* o) { return o && rigBodyOf(o) != o; }
+    std::vector<Obj*> rigPartsOf(const Obj& body)
+    {
+        std::vector<Obj*> v;
+        for (auto& x : sL.objs) if (x.rig && x.rig->owner == body.id && x.id != body.id) v.push_back(&x);
+        return v;
+    }
+    // the body and its parts
+    std::vector<Obj*> rigMembers(Obj& body)
+    {
+        std::vector<Obj*> v(1, &body);
+        for (Obj* p : rigPartsOf(body)) v.push_back(p);
+        return v;
+    }
+
+    // an object's points in its character's rig space: a part keeps its own place in the scene and
+    // goes through its body's (so its pivot, its box UVs and its moves stay its own)
+    struct RigXf
+    {
+        MR::Frame f;
+        bool part = false;
+        LLQuaternion qo, qb;
+        LLVector3 d;
+    };
+    RigXf rigXf(const Obj& o, const RigObj& r)
+    {
+        RigXf x;
+        x.f = r.frame;
+        const Obj* b = rigBodyOf(&o);
+        if (b != &o)
+        {
+            x.part = true;
+            x.f = b->rig->frame;
+            x.qo = o.rot;
+            x.qb = b->rot;
+            x.d = LLVector3(o.pos - b->pos);
+        }
+        return x;
+    }
+    V3 rigTo(const RigXf& x, const V3& p) { return MR::toRig(x.f, x.part ? M3((L3(p) * x.qo + x.d) * ~x.qb) : p); }
+    V3 rigFrom(const RigXf& x, const V3& q)
+    {
+        const V3 l = MR::fromRig(x.f, q);
+        return x.part ? M3((L3(l) * x.qb - x.d) * ~x.qo) : l;
+    }
+    V3 rigDirTo(const RigXf& x, const V3& d) { return MR::dirToRig(x.f, x.part ? M3((L3(d) * x.qo) * ~x.qb) : d); }
+
     std::vector<V3> rigPoints(const Obj& o, const RigObj& r)
     {
+        const RigXf x = rigXf(o, r);
         std::vector<V3> P;
         P.reserve(o.mesh.p.size());
-        for (const V3& p : o.mesh.p) P.push_back(MR::toRig(r.frame, p));
+        for (const V3& p : o.mesh.p) P.push_back(rigTo(x, p));
         return P;
     }
     RigObj* rigEdit(Obj& o)
@@ -18345,15 +18485,26 @@ namespace
     }
 
     // ---- the test on your own avatar: our joints, your avatar's rotations (animations, poses)
-    bool rigPose(const Obj& o, const RigObj& r, std::vector<LLVector3>& out)
+    // the bones of a posed character: each SL bone's place and turn, from your avatar (agent space,
+    // the test) or from Pose's turns (rig space)
+    struct RigBones
+    {
+        std::vector<LLVector3> p;
+        std::vector<LLQuaternion> q;
+        std::vector<char> ok;
+        std::vector<V3> J;   // the rig's joints
+        bool agent = false;
+    };
+    bool rigAvatarBones(const RigObj& r, RigBones& b)
     {
         if (!isAgentAvatarValid() || r.stage < 2) return false;
         const MR::Skeleton& sk = rigSkel();
         const size_t n = sk.bones.size();
-        std::vector<LLVector3> wp(n);
-        std::vector<LLQuaternion> wr(n);
-        std::vector<char> ok(n, 0);
-        std::vector<V3> J(n);
+        b.p.assign(n, LLVector3::zero);
+        b.q.assign(n, LLQuaternion());
+        b.ok.assign(n, 0);
+        b.J.assign(n, V3());
+        b.agent = true;
         for (size_t i = 0; i < n; ++i)
         {
             const MR::Bone& B = sk.bones[i];
@@ -18362,60 +18513,32 @@ namespace
             if (it == r.joints.end()) continue;
             LLJoint* j = gAgentAvatarp->getJoint(B.name);
             if (!j) continue;
-            J[i] = it->second;
+            b.J[i] = it->second;
             const S32 p = B.parent;
-            if (p < 0 || !ok[(size_t)p])
+            if (p < 0 || !b.ok[(size_t)p])
             {
-                wp[i] = j->getWorldPosition();
-                wr[i] = j->getWorldRotation();
+                b.p[i] = j->getWorldPosition();
+                b.q[i] = j->getWorldRotation();
             }
             else
             {
-                wp[i] = wp[(size_t)p] + L3(J[i] - J[(size_t)p]) * wr[(size_t)p];
-                wr[i] = j->getRotation() * wr[(size_t)p];
+                b.p[i] = b.p[(size_t)p] + L3(b.J[i] - b.J[(size_t)p]) * b.q[(size_t)p];
+                b.q[i] = j->getRotation() * b.q[(size_t)p];
             }
-            ok[i] = 1;
-        }
-        std::vector<S32> boneOf(r.skin.joints.size(), -1);
-        for (size_t j = 0; j < r.skin.joints.size(); ++j)
-        {
-            S32 b = sk.find(r.skin.joints[j]);
-            if (b >= 0 && sk.bones[(size_t)b].volume) b = sk.bones[(size_t)b].parent;
-            boneOf[j] = b;
-        }
-        out.resize(o.mesh.p.size());
-        const LLVector3 org = originAgent(o);
-        for (size_t v = 0; v < o.mesh.p.size(); ++v)
-        {
-            const V3 pr = MR::toRig(r.frame, o.mesh.p[v]);
-            LLVector3 acc;
-            F32 sum = 0.f;
-            if (v < r.skin.weights.size())
-                for (const auto& jw : r.skin.weights[v])
-                {
-                    const S32 b = jw.first >= 0 && (size_t)jw.first < boneOf.size() ? boneOf[(size_t)jw.first] : -1;
-                    if (b < 0 || !ok[(size_t)b]) continue;
-                    acc += (wp[(size_t)b] + L3(pr - J[(size_t)b]) * wr[(size_t)b]) * (F32)jw.second;
-                    sum += (F32)jw.second;
-                }
-            out[v] = sum > 1e-6f ? acc / sum : org + L3(o.mesh.p[v]) * o.rot;
+            b.ok[i] = 1;
         }
         return true;
     }
-    const std::vector<LLVector3>* rigPosedFor(const Obj& o)
-    {
-        if ((!sRg.test && !sRg.posing) || sRg.posedObj != o.id || sRg.posed.size() != o.mesh.p.size()) return nullptr;
-        return &sRg.posed;
-    }
-
-    // Pose: the bones' turns down the hierarchy, then each point by its weights (linear blend skinning)
-    void rigPoseCompute(const Obj& o, const RigObj& r)
+    // Pose: the bones' turns down the hierarchy (and the posed joints to draw)
+    void rigPoseBones(const RigObj& r, RigBones& b)
     {
         const MR::Skeleton& sk = rigSkel();
         const size_t n = sk.bones.size();
-        std::vector<LLVector3> pw(n);
-        std::vector<LLQuaternion> rw(n);
-        std::vector<char> ok(n, 0);
+        b.p.assign(n, LLVector3::zero);
+        b.q.assign(n, LLQuaternion());
+        b.ok.assign(n, 0);
+        b.J.assign(n, V3());
+        b.agent = false;
         sRg.posedJoints.clear();
         for (size_t i = 0; i < n; ++i)
         {
@@ -18426,44 +18549,63 @@ namespace
             auto q = sRg.pose.find(B.name);
             const LLQuaternion rl = q != sRg.pose.end() ? q->second : LLQuaternion();
             const S32 p = B.parent;
-            if (p >= 0 && ok[(size_t)p])
+            b.J[i] = it->second;
+            if (p >= 0 && b.ok[(size_t)p])
             {
-                const V3 jp = r.joints.at(sk.bones[(size_t)p].name);
-                pw[i] = pw[(size_t)p] + L3(it->second - jp) * rw[(size_t)p];
-                rw[i] = rl * rw[(size_t)p];
+                b.p[i] = b.p[(size_t)p] + L3(it->second - b.J[(size_t)p]) * b.q[(size_t)p];
+                b.q[i] = rl * b.q[(size_t)p];
             }
-            else { pw[i] = L3(it->second); rw[i] = rl; }
-            ok[i] = 1;
-            sRg.posedJoints[B.name] = M3(pw[i]);
+            else { b.p[i] = L3(it->second); b.q[i] = rl; }
+            b.ok[i] = 1;
+            sRg.posedJoints[B.name] = M3(b.p[i]);
             auto en = r.joints.find(B.name + ".end");
-            if (en != r.joints.end()) sRg.posedJoints[B.name + ".end"] = M3(pw[i] + L3(en->second - it->second) * rw[i]);
+            if (en != r.joints.end()) sRg.posedJoints[B.name + ".end"] = M3(b.p[i] + L3(en->second - it->second) * b.q[i]);
         }
+    }
+    // one object of the character bent by its weights (linear blend skinning), its points in agent space
+    void rigSkinWith(const Obj& o, const RigObj& r, const RigBones& b, std::vector<LLVector3>& out)
+    {
+        const MR::Skeleton& sk = rigSkel();
         std::vector<S32> boneOf(r.skin.joints.size(), -1);
         for (size_t j = 0; j < r.skin.joints.size(); ++j)
         {
-            S32 b = sk.find(r.skin.joints[j]);
-            if (b >= 0 && sk.bones[(size_t)b].volume) b = sk.bones[(size_t)b].parent;
-            boneOf[j] = b;
+            S32 k = sk.find(r.skin.joints[j]);
+            if (k >= 0 && sk.bones[(size_t)k].volume) k = sk.bones[(size_t)k].parent;
+            boneOf[j] = k;
         }
-        sRg.posed.resize(o.mesh.p.size());
+        const RigXf x = rigXf(o, r);
+        out.resize(o.mesh.p.size());
         for (size_t v = 0; v < o.mesh.p.size(); ++v)
         {
-            const V3 pr = MR::toRig(r.frame, o.mesh.p[v]);
+            const V3 pr = rigTo(x, o.mesh.p[v]);
             LLVector3 acc;
             F32 sum = 0.f;
             if (v < r.skin.weights.size())
                 for (const auto& jw : r.skin.weights[v])
                 {
-                    const S32 b = jw.first >= 0 && (size_t)jw.first < boneOf.size() ? boneOf[(size_t)jw.first] : -1;
-                    if (b < 0 || !ok[(size_t)b]) continue;
-                    const V3 jb = r.joints.at(sk.bones[(size_t)b].name);
-                    acc += (pw[(size_t)b] + L3(pr - jb) * rw[(size_t)b]) * (F32)jw.second;
+                    const S32 k = jw.first >= 0 && (size_t)jw.first < boneOf.size() ? boneOf[(size_t)jw.first] : -1;
+                    if (k < 0 || (size_t)k >= b.ok.size() || !b.ok[(size_t)k]) continue;
+                    acc += (b.p[(size_t)k] + L3(pr - b.J[(size_t)k]) * b.q[(size_t)k]) * (F32)jw.second;
                     sum += (F32)jw.second;
                 }
-            const V3 q = sum > 1e-6f ? M3(acc / sum) : pr;
-            sRg.posed[v] = toAgent(o, MR::fromRig(r.frame, q));
+            if (b.agent) out[v] = sum > 1e-6f ? acc / sum : toAgent(o, o.mesh.p[v]);
+            else out[v] = toAgent(o, rigFrom(x, sum > 1e-6f ? M3(acc / sum) : pr));
         }
-        sRg.posedObj = o.id;
+    }
+    // the whole character posed: the body and every bound part
+    void rigPoseAll(Obj& body, const RigBones& b)
+    {
+        sRg.posed.clear();
+        for (Obj* m : rigMembers(body))
+            if (m->rig && m->rig->stage >= 2 && !m->hidden) rigSkinWith(*m, *m->rig, b, sRg.posed[m->id]);
+        sRg.posedObj = body.id;
+    }
+    const std::vector<LLVector3>* rigPosedFor(const Obj& o)
+    {
+        if (!sRg.test && !sRg.posing) return nullptr;
+        auto it = sRg.posed.find(o.id);
+        if (it == sRg.posed.end() || it->second.size() != o.mesh.p.size()) return nullptr;
+        return &it->second;
     }
     void rigPoseStop() { sRg.posing = false; sRg.pose.clear(); sRg.posedJoints.clear(); sRg.posed.clear(); sRg.posedObj = 0; }
     // the joints to draw and pick: posed while posing, else the rig's own
@@ -18636,6 +18778,297 @@ namespace
         return LLSD().with("ok", true).with("started", true);
     }
 
+    // ---- a character's parts: their weights by their role, in the pose the body's weights are in
+    size_t rigMergeTo(MR::Skin& s, const std::function<std::string(const std::string&)>& to);
+    bool rigNameHas(const std::string& name, std::initializer_list<const char*> words)
+    {
+        std::string n = name;
+        LLStringUtil::toLower(n);
+        for (const char* w : words) if (n.find(w) != std::string::npos) return true;
+        return false;
+    }
+    // a first guess from the part's name: eyes and hats on one bone, hair and skirts soft, props not rigged
+    S32 rigRoleGuess(const std::string& name)
+    {
+        if (rigNameHas(name, { "lash", "brow", "skin", "tattoo", "nail" })) return ROLE_SKIN;
+        if (rigNameHas(name, { "eye", "teeth", "tooth", "tongue", "hat", "cap", "helmet", "crown", "glasses", "mask", "ring", "bracelet", "watch", "piercing", "horn", "armour", "armor", "visor" })) return ROLE_RIGID;
+        if (rigNameHas(name, { "hair", "skirt", "dress", "cape", "cloak", "scarf", "robe", "gown", "beard", "fur" })) return ROLE_SOFT;
+        if (rigNameHas(name, { "sword", "shield", "weapon", "gun", "staff", "wand", "bag", "purse", "prop", "lamp", "book" })) return ROLE_STATIC;
+        return ROLE_SKIN;
+    }
+    // each bone's total weight (a volume counted on its bone)
+    std::map<std::string, double> rigBoneTotals(const MR::Skin& s)
+    {
+        const MR::Skeleton& sk = rigSkel();
+        std::map<std::string, double> tot;
+        for (const auto& w : s.weights)
+            for (const auto& jw : w)
+            {
+                if (jw.first < 0 || (size_t)jw.first >= s.joints.size()) continue;
+                std::string n = s.joints[(size_t)jw.first];
+                const S32 b = sk.find(n);
+                if (b >= 0 && sk.bones[(size_t)b].volume && sk.bones[(size_t)b].parent >= 0) n = sk.bones[(size_t)sk.bones[(size_t)b].parent].name;
+                tot[n] += jw.second;
+            }
+        return tot;
+    }
+    std::string rigDominantBone(const MR::Skin& s)
+    {
+        std::string best;
+        double bw = -1.0;
+        for (const auto& kv : rigBoneTotals(s)) if (kv.second > bw) { bw = kv.second; best = kv.first; }
+        return best;
+    }
+    // a soft part's anchor: its main bone, or their parent when both sides share it (a skirt on both hips: the pelvis)
+    std::string rigSoftAnchor(const MR::Skin& s)
+    {
+        const MR::Skeleton& sk = rigSkel();
+        const auto tot = rigBoneTotals(s);
+        std::string a = rigDominantBone(s);
+        for (int guard = 0; guard < 8 && !a.empty(); ++guard)
+        {
+            const std::string m = MR::mirrorName(a);
+            auto ia = tot.find(a), im = tot.find(m);
+            if (m == a || im == tot.end() || ia == tot.end() || im->second < 0.25 * ia->second) break;
+            const S32 b = sk.find(a);
+            if (b < 0 || sk.bones[(size_t)b].parent < 0) break;
+            a = sk.bones[(size_t)sk.bones[(size_t)b].parent].name;
+        }
+        return a;
+    }
+    // soft: only the anchor, the bones above it and a few below it (fewer when stiff), then smoothed
+    void rigSoften(MR::Skin& s, const std::vector<MR::Tri>& T, const std::string& anchor, F32 stiff)
+    {
+        const MR::Skeleton& sk = rigSkel();
+        const S32 a = sk.find(anchor);
+        if (a < 0) return;
+        std::set<S32> ok;
+        for (S32 k = a; k >= 0; k = sk.bones[(size_t)k].parent) ok.insert(k);
+        const S32 depth = llclamp(ll_round((1.f - stiff) * 3.f), 0, 3);
+        const bool faceAnchor = MR::setOf(sk.bones[(size_t)a]) == MR::SET_FACE;
+        std::function<void(S32, S32)> down = [&](S32 b, S32 d)
+        {
+            if (d > depth) return;
+            for (S32 c : sk.children(b))
+            {
+                const MR::Bone& C = sk.bones[(size_t)c];
+                if (C.volume || (!faceAnchor && MR::setOf(C) == MR::SET_FACE)) continue;
+                ok.insert(c);
+                down(c, d + 1);
+            }
+        };
+        down(a, 1);
+        rigMergeTo(s, [&](const std::string& n) -> std::string
+        {
+            S32 k = sk.find(n);
+            if (k < 0) return anchor;
+            if (sk.bones[(size_t)k].volume)
+            {
+                if (ok.count(sk.bones[(size_t)k].parent)) return n;
+                k = sk.bones[(size_t)k].parent;
+            }
+            while (k >= 0 && !ok.count(k)) k = sk.bones[(size_t)k].parent;
+            return k >= 0 ? sk.bones[(size_t)k].name : anchor;
+        });
+        MGCreatorWeights::smooth(s, T, 2 + ll_round(stiff * 6.f), 0.5);
+    }
+    // each point's piece (faces joined by shared points)
+    std::vector<S32> rigPieces(const Mesh& m)
+    {
+        std::vector<S32> up(m.p.size());
+        for (size_t i = 0; i < up.size(); ++i) up[i] = (S32)i;
+        auto root = [&](S32 a) { while (up[(size_t)a] != a) { up[(size_t)a] = up[(size_t)up[(size_t)a]]; a = up[(size_t)a]; } return a; };
+        for (const auto& f : m.f)
+            for (int v : f.v)
+                if (v >= 0 && (size_t)v < up.size() && !f.v.empty() && f.v[0] >= 0 && (size_t)f.v[0] < up.size())
+                {
+                    const S32 a = root(v), b = root(f.v[0]);
+                    if (a != b) up[(size_t)a] = b;
+                }
+        for (size_t i = 0; i < up.size(); ++i) up[i] = root((S32)i);
+        return up;
+    }
+    // the bone a rigid (or not rigged) part follows: yours, an eye's, else the one under most of it
+    std::string rigRigidBone(const RigObj& r, const MR::Skin& under)
+    {
+        const MR::Skeleton& sk = rigSkel();
+        if (!r.partBone.empty() && sk.find(r.partBone) >= 0) return r.partBone;
+        std::string b = rigDominantBone(under);
+        if (b.empty() || sk.find(b) < 0) b = "mHead";
+        return b;
+    }
+    bool rigIsEyes(const Obj& o, const RigObj& r) { return r.partBone.empty() && rigNameHas(o.name, { "eye" }) && !rigNameHas(o.name, { "lash", "brow" }); }
+    // the attachment point a part worn apart goes on, from its bone
+    std::string rigAttachFor(const std::string& bone)
+    {
+        static const std::map<std::string, std::string> A = {
+            { "mHead", "Skull" }, { "mSkull", "Skull" }, { "mNeck", "Neck" }, { "mChest", "Chest" }, { "mTorso", "Stomach" }, { "mPelvis", "Pelvis" },
+            { "mCollarLeft", "Left Shoulder" }, { "mCollarRight", "Right Shoulder" }, { "mShoulderLeft", "L Upper Arm" }, { "mShoulderRight", "R Upper Arm" },
+            { "mElbowLeft", "L Forearm" }, { "mElbowRight", "R Forearm" }, { "mWristLeft", "Left Hand" }, { "mWristRight", "Right Hand" },
+            { "mHipLeft", "Left Hip" }, { "mHipRight", "Right Hip" }, { "mKneeLeft", "L Lower Leg" }, { "mKneeRight", "R Lower Leg" },
+            { "mAnkleLeft", "Left Foot" }, { "mAnkleRight", "Right Foot" }, { "mEyeLeft", "Left Eyeball" }, { "mEyeRight", "Right Eyeball" },
+            { "mFaceJaw", "Chin" }, { "mFaceNoseBase", "Nose" }, { "mTail1", "Tail Base" }, { "mTail4", "Tail Tip" },
+            { "mWing1Left", "Left Wing" }, { "mWing1Right", "Right Wing" }, { "mGroin", "Groin" }, { "mHindLimb1Left", "Left Hind Hip" }, { "mHindLimb1Right", "Right Hind Hip" } };
+        const MR::Skeleton& sk = rigSkel();
+        for (S32 k = sk.find(bone); k >= 0; k = sk.bones[(size_t)k].parent)
+        {
+            auto it = A.find(sk.bones[(size_t)k].name);
+            if (it != A.end()) return it->second;
+        }
+        return "Pelvis";
+    }
+    // a part's weights from its role: src are the points (rig space), triangles and weights it takes them from
+    void rigPartWeights(const Obj& o, const RigObj& r, const std::vector<V3>& P, const std::vector<V3>& srcP, const std::vector<MR::Tri>& srcT,
+                        const MR::Skin& srcSkin, MR::Skin& out)
+    {
+        const MR::Skeleton& sk = rigSkel();
+        if (r.role == ROLE_OWN && r.skin.weights.size() == P.size() && !r.skin.joints.empty()) { out = r.skin; return; }
+        // the source on its bones only (fitted is made again for the part when the rig wants it)
+        MR::Skin src = srcSkin;
+        rigMergeTo(src, [&](const std::string& n) -> std::string
+        {
+            const S32 b = sk.find(n);
+            return b >= 0 && sk.bones[(size_t)b].volume && sk.bones[(size_t)b].parent >= 0 ? sk.bones[(size_t)sk.bones[(size_t)b].parent].name : n;
+        });
+        MR::Skin t;
+        MR::transfer(srcP, srcT, src, P, t);
+        if (r.role == ROLE_SOFT)
+        {
+            const std::string anchor = !r.partBone.empty() && sk.find(r.partBone) >= 0 ? r.partBone : rigSoftAnchor(t);
+            rigSoften(t, MR::triangles(o.mesh), anchor, r.stiff);
+        }
+        if (r.role != ROLE_RIGID && r.role != ROLE_STATIC) { out = t; return; }
+        // all of it on one bone; a pair of eyes in one object: each eye on its own
+        out = MR::Skin();
+        out.weights.assign(P.size(), MGCreatorWeights::VertexWeights());
+        if (rigIsEyes(o, r) && sk.find("mEyeLeft") >= 0)
+        {
+            const std::vector<S32> pc = rigPieces(o.mesh);
+            std::map<S32, std::pair<F64, S32>> side;   // piece -> (sum of y, points)
+            for (size_t v = 0; v < P.size() && v < pc.size(); ++v) { side[pc[v]].first += P[v].y; ++side[pc[v]].second; }
+            const int jl = MR::jointIndex(out, "mEyeLeft", MR::translate(V3())), jr = MR::jointIndex(out, "mEyeRight", MR::translate(V3()));
+            for (size_t v = 0; v < P.size() && v < pc.size(); ++v)
+            {
+                const auto& sd = side[pc[v]];
+                out.weights[v].push_back({ sd.first / llmax(sd.second, 1) > 0.0 ? jl : jr, 1.0 });   // rig y: the character's left
+            }
+            return;
+        }
+        const int j = MR::jointIndex(out, rigRigidBone(r, t), MR::translate(V3()));
+        for (auto& w : out.weights) w.push_back({ j, 1.0 });
+    }
+    // the finishing touches every bound part gets: the joints, fitted mesh, at most 4 bones a point, the caches
+    void rigPartFinish(Obj& o, RigObj& r, const std::vector<V3>& Prig, const MR::Points& joints, const RigObj& body)
+    {
+        r.joints = joints;
+        MR::setBinds(r.skin, rigSkel(), r.joints);
+        if (body.fitted && (r.role == ROLE_SKIN || r.role == ROLE_SOFT) && !rigVolumes().empty())
+        {
+            std::vector<double> flat;
+            flat.reserve(Prig.size() * 3);
+            for (const V3& p : Prig) { flat.push_back(p.x); flat.push_back(p.y); flat.push_back(p.z); }
+            const MGCreatorWeights::Mat I = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+            MGCreatorWeights::toFitted(r.skin, flat, I, rigVolumes(), body.fittedShare);
+        }
+        MGCreatorWeights::limit(r.skin, 4, 0.01);
+        if (r.role == ROLE_STATIC && r.attach.empty()) r.attach = rigAttachFor(rigDominantBone(r.skin));
+        r.stage = 2;
+        r.stalePos = false;
+        r.topo = topoSig(o.mesh);
+        r.bindPos = Prig;
+        r.bindTris = MR::triangles(o.mesh);
+        r.ver = o.ver;
+    }
+    // the body's settings a part shares (the skeleton is the body's: markers stay the body's)
+    void rigPartCopySettings(RigObj& r, const RigObj& b)
+    {
+        r.sets = b.sets; r.fingers = b.fingers; r.faceWeights = b.faceWeights; r.keepProportions = b.keepProportions;
+        r.fitted = b.fitted; r.fittedShare = b.fittedShare; r.animesh = b.animesh; r.body = b.body; r.frame = b.frame;
+        r.markers.clear();
+    }
+    // one part weighted again from the body as it is now (bound, in Second Life's pose): nothing moves
+    bool rigPartBind(Obj& o)
+    {
+        Obj* b = rigBodyOf(&o);
+        if (b == &o || !b->rig) return false;
+        RigObj* r = rigEdit(o);
+        rigPartCopySettings(*r, *b->rig);
+        if (b->rig->stage < 2) { r->joints = b->rig->joints; r->stage = llmin(b->rig->stage, 1); r->skin = MR::Skin(); return true; }
+        const Obj* src = b;
+        if (r->proxy) { const Obj* px = rigFind(r->proxy); if (px && px != &o && px->rig && px->rig->stage >= 2 && rigBodyOf(px) == b) src = px; }
+        const std::vector<V3> P = rigPoints(o, *r);
+        rigPartWeights(o, *r, P, rigPoints(*src, *src->rig), MR::triangles(src->mesh), src->rig->skin, r->skin);
+        rigPartFinish(o, *r, P, b->rig->joints, *b->rig);
+        return true;
+    }
+    // a part joins a character: the body's skeleton, its role's weights
+    std::string rigJoin(Obj& o, Obj& body, S32 role)
+    {
+        if (&o == &body) return "it is the body";
+        if (!body.rig) return "the body has no rig yet: Start it first";
+        if (body.rig->owner) return body.name + " is itself a part";
+        if (!rigPartsOf(o).empty()) return o.name + " is the body of other parts";
+        // already bound (an imported rigged mesh, weights painted before): it keeps its weights unless told otherwise
+        const bool bound = o.rig && o.rig->stage >= 2 && o.rig->skin.weights.size() == o.mesh.p.size();
+        std::shared_ptr<RigObj> r = o.rig ? std::make_shared<RigObj>(*o.rig) : std::make_shared<RigObj>();
+        r->owner = body.id;
+        r->role = role >= ROLE_SKIN && role < ROLE_COUNT ? role : (bound ? (S32)ROLE_OWN : rigRoleGuess(o.name));
+        if (r->role == ROLE_OWN && (!o.rig || o.rig->stage < 2)) r->role = ROLE_SKIN;
+        o.rig = r;
+        rigPartBind(o);
+        return std::string();
+    }
+    std::string rigPartLine(const Obj& o)
+    {
+        const RigObj& r = *o.rig;
+        std::string s = o.name + ": " + ROLE_NAMES[llclamp(r.role, 0, ROLE_COUNT - 1)];
+        if ((r.role == ROLE_RIGID || r.role == ROLE_STATIC) && r.stage >= 2) s += " (" + rigDominantBone(r.skin) + ")";
+        return s;
+    }
+    // parts follow their body: its skeleton (moved joints, a new fit) and settings; a part whose body is
+    // gone stands on its own; a part whose body got bound some other way (a devkit, an import) is weighted
+    void rigPartsSync()
+    {
+        if (sRg.job) return;
+        for (auto& o : sL.objs)
+        {
+            if (!o.rig || !o.rig->owner) continue;
+            if (sRg.drag == 3 && sRg.stroke && o.rig.get() == sRg.stroke.get()) continue;
+            Obj* b = rigFind(o.rig->owner);
+            if (!b || b == &o || !b->rig || b->rig->owner)
+            {
+                RigObj* r = rigEdit(o);
+                r->owner = 0;
+                r->role = ROLE_BODY;
+                r->proxy = 0;
+                continue;
+            }
+            const RigObj& br = *b->rig;
+            const RigObj& pr = *o.rig;
+            if (br.stage >= 2 && pr.stage < 2) { rigPartBind(o); continue; }
+            const S32 stage = br.stage < 2 ? llmin(br.stage, 1) : pr.stage;
+            bool same = stage == pr.stage && pr.sets == br.sets && pr.fingers == br.fingers && pr.faceWeights == br.faceWeights && pr.keepProportions == br.keepProportions &&
+                        pr.fitted == br.fitted && pr.animesh == br.animesh && pr.body == br.body && pr.frame.facing == br.frame.facing &&
+                        pr.frame.origin.x == br.frame.origin.x && pr.frame.origin.y == br.frame.origin.y && pr.frame.origin.z == br.frame.origin.z && pr.joints.size() == br.joints.size();
+            if (same)
+                for (auto i = pr.joints.begin(), j = br.joints.begin(); i != pr.joints.end(); ++i, ++j)
+                    if (i->first != j->first || i->second.x != j->second.x || i->second.y != j->second.y || i->second.z != j->second.z) { same = false; break; }
+            if (same) continue;
+            RigObj* r = rigEdit(o);
+            rigPartCopySettings(*r, br);
+            r->joints = br.joints;
+            r->stage = stage;
+            if (r->stage >= 2) MR::setBinds(r->skin, rigSkel(), r->joints);
+        }
+    }
+    // a part painted or edited by hand keeps its weights from then on
+    void rigPartOwn(RigObj* r, const Obj& o)
+    {
+        if (!r || !r->owner || r->role == ROLE_OWN || r->role == ROLE_STATIC) return;
+        r->role = ROLE_OWN;
+        sL.hint = o.name + " keeps the weights you give it now (its role: Own weights). Binding the body again leaves them as they are.";
+    }
+
     // the bind's result, on the main thread: into SL's pose, fitted mesh, the rig updated
     void rigBindFinish()
     {
@@ -18689,10 +19122,48 @@ namespace
         r->bindPos = P;
         r->bindTris = job->T;
         r->ver = sameMesh ? o->ver : job->objVer;   // edited meanwhile: rigSync carries the weights to the new points
+        // the parts: weights from the body's in the pose they were made in, then into SL's pose with it
+        // (the same joints straighten them, so hair, eyes and clothes stay where they sat on the body)
+        const bool straightened = sameMesh && MR::bodyDef(r->body).straighten;
+        std::vector<Obj*> parts = rigPartsOf(*o);
+        std::stable_sort(parts.begin(), parts.end(), [](const Obj* a, const Obj* b) { return (a->rig->proxy != 0) < (b->rig->proxy != 0); });
+        std::map<U32, std::vector<V3>> pre;
+        std::map<U32, MR::Skin> preSkin;
+        for (Obj* p : parts)
+        {
+            RigObj* pr = rigEdit(*p);
+            rigPartCopySettings(*pr, *r);
+            const std::vector<V3> PP = rigPoints(*p, *pr);
+            const std::vector<V3>* sP = &job->P;
+            const std::vector<MR::Tri>* sT = &job->T;
+            const MR::Skin* sS = &job->out;
+            std::vector<MR::Tri> pxT;
+            const Obj* px = pr->proxy ? rigFind(pr->proxy) : nullptr;
+            if (px && pre.count(px->id)) { sP = &pre[px->id]; pxT = MR::triangles(px->mesh); sT = &pxT; sS = &preSkin[px->id]; }
+            rigPartWeights(*p, *pr, PP, *sP, *sT, *sS, pr->skin);
+            pre[p->id] = PP;
+            preSkin[p->id] = pr->skin;
+        }
+        for (Obj* p : parts)
+        {
+            RigObj* pr = rigEdit(*p);
+            std::vector<V3> PP = pre[p->id];
+            if (straightened)
+            {
+                MR::Points jc = job->joints;
+                std::vector<std::string> nn;
+                MR::straighten(rigSkel(), jc, !r->keepProportions, pr->skin, PP, nn);
+                const RigXf x = rigXf(*p, *pr);
+                for (size_t i = 0; i < p->mesh.p.size() && i < PP.size(); ++i) p->mesh.p[i] = rigFrom(x, PP[i]);
+                touch(*p);
+            }
+            rigPartFinish(*p, *pr, PP, r->joints, *r);
+        }
         if (sRg.bone.empty() || std::find(r->skin.joints.begin(), r->skin.joints.end(), sRg.bone) == r->skin.joints.end()) sRg.bone = "mChest";
         rigWeightsDirty();
         sRg.tool = RT_PAINT;
-        std::string h = "Bound: " + std::to_string(r->skin.joints.size()) + " bones. Test it on your avatar, then fix with the weight brushes (click a joint's ball to pick its bone).";
+        std::string h = "Bound: " + std::to_string(r->skin.joints.size()) + " bones" + (parts.empty() ? std::string() : ", " + std::to_string(parts.size()) + (parts.size() == 1 ? " part" : " parts") + " with it") +
+                        ". Test it on your avatar, then fix with the weight brushes (click a joint's ball to pick its bone).";
         for (const auto& n : r->notes) h += " " + n;
         sL.hint = h;
         changed();
@@ -19268,7 +19739,7 @@ namespace
         if (ev == 2)
         {
             if (!sRg.drag) return false;
-            Obj* o = rigObj();
+            Obj* o = rigBodyOf(rigObj());   // markers and joints: the character's skeleton (its body's)
             if (o && o->rig && sRg.moved && !(sRg.posing && sRg.drag == 4))
             {
                 RigObj* r = rigEdit(*o);
@@ -19298,9 +19769,12 @@ namespace
         if (ev == 0 && mapOn()) return mapMouse(x, y);
         if (!o->rig || mapOn()) return false;
         const RigObj& rc = *o->rig;
+        // the skeleton's tools work on the body (a part shares its skeleton); the brushes on the object
+        Obj* so = rigBodyOf(o);
+        const RigObj& sc = *so->rig;
         if (ev == 1)
         {
-            if (sRg.drag == 4) { rigGizDrag(*o, x, y, mask); return true; }
+            if (sRg.drag == 4) { rigGizDrag(*so, x, y, mask); return true; }
             if (sRg.drag == 1 || sRg.drag == 2)
             {
                 // nothing moves until the mouse has really moved (a click only selects)
@@ -19314,8 +19788,8 @@ namespace
                 // in the plane facing you through the handle, by the mouse's travel (no jump to the surface)
                 const LLVector3 now = sculptPlanePoint(x, y, sRg.pressAgent), was = sculptPlanePoint(sRg.pressX, sRg.pressY, sRg.pressAgent);
                 const F32 fine = (mask & MASK_SHIFT) ? 0.2f : 1.f;
-                const V3 dLocal = M3((now - was) * fine * ~o->rot);
-                RigObj* r = rigEdit(*o);
+                const V3 dLocal = M3((now - was) * fine * ~so->rot);
+                RigObj* r = rigEdit(*so);
                 const V3 dRig = MR::dirToRig(r->frame, dLocal);
                 for (const auto& kv : sRg.dragOrig)
                 {
@@ -19333,10 +19807,10 @@ namespace
                 return true;
             }
             // hover: the gizmo, a bone, a marker
-            rigGizBuild(*o, rc);
+            rigGizBuild(*so, sc);
             sGz.hover = rigGizPart(x, y);
             bool hbJoint = false;
-            std::string hb = rc.stage >= 1 && !sRg.test ? rigBoneAt(*o, rc, x, y, &hbJoint) : std::string();
+            std::string hb = sc.stage >= 1 && !sRg.test ? rigBoneAt(*so, sc, x, y, &hbJoint) : std::string();
             // the brushes paint where the mouse is: a bone lights up only where a click picks it
             const bool brush = sRg.tool == RT_PAINT || sRg.tool == RT_ERASE || sRg.tool == RT_SMOOTH;
             if (brush && !hbJoint && !(mask & MASK_SHIFT)) hb.clear();
@@ -19348,7 +19822,7 @@ namespace
         }
         // a press: the gizmo first
         const bool shift = (mask & MASK_SHIFT) != 0;
-        if ((sRg.tool == RT_MARKER || sRg.tool == RT_JOINT) && !shift && rigGizPress(*o, x, y)) { changed(); return true; }
+        if ((sRg.tool == RT_MARKER || sRg.tool == RT_JOINT) && !shift && rigGizPress(*so, x, y)) { changed(); return true; }
         if ((mask & MASK_CONTROL) && sRg.over && rc.stage >= 2)
         {
             // Ctrl+click: the bone with most weight there
@@ -19383,16 +19857,16 @@ namespace
             sRg.pressY = y;
             sRg.dragOrig.clear();
             sRg.dragMirror.clear();
-            const V3 at = joints ? MR::fromRig(rc.frame, rc.joints.at(joints ? sRg.bone : sRg.marker)) : rc.markers.at(sRg.marker);
-            sRg.pressAgent = toAgent(*o, at);
+            const V3 at = joints ? MR::fromRig(sc.frame, sc.joints.at(joints ? sRg.bone : sRg.marker)) : sc.markers.at(sRg.marker);
+            sRg.pressAgent = toAgent(*so, at);
             for (const auto& id : sRg.sel)
             {
                 if (joints)
                 {
-                    if (!rc.joints.count(id)) continue;
-                    for (const auto& j : sRg.gizChildren ? rigBelow(rc, id) : std::vector<std::string>(1, id)) sRg.dragOrig[j] = rc.joints.at(j);
+                    if (!sc.joints.count(id)) continue;
+                    for (const auto& j : sRg.gizChildren ? rigBelow(sc, id) : std::vector<std::string>(1, id)) sRg.dragOrig[j] = sc.joints.at(j);
                 }
-                else if (rc.markers.count(id)) sRg.dragOrig[id] = rc.markers.at(id);
+                else if (sc.markers.count(id)) sRg.dragOrig[id] = sc.markers.at(id);
             }
             if (sRg.sym)
             {
@@ -19403,28 +19877,28 @@ namespace
                     if (joints) m = MR::mirrorName(kv.first);
                     else if (const MR::MarkerDef* d = MR::markerDef(kv.first)) m = d->mirror;
                     if (m.empty() || m == kv.first || sRg.dragOrig.count(m)) continue;
-                    if (joints ? rc.joints.count(m) > 0 : rc.markers.count(m) > 0) { extra[m] = joints ? rc.joints.at(m) : rc.markers.at(m); sRg.dragMirror.insert(m); }
+                    if (joints ? sc.joints.count(m) > 0 : sc.markers.count(m) > 0) { extra[m] = joints ? sc.joints.at(m) : sc.markers.at(m); sRg.dragMirror.insert(m); }
                 }
                 sRg.dragOrig.insert(extra.begin(), extra.end());
             }
         };
         if (sRg.tool == RT_MARKER)
         {
-            const std::string id = rigHandleAt(*o, rc, x, y, false);
+            const std::string id = rigHandleAt(*so, sc, x, y, false);
             if (!id.empty()) { pick(id, false); armDrag(false); changed(); return true; }
-            if (rc.stage >= 1)
+            if (sc.stage >= 1)
             {
                 bool onJoint = false;
-                const std::string b = rigBoneAt(*o, rc, x, y, &onJoint);
+                const std::string b = rigBoneAt(*so, sc, x, y, &onJoint);
                 if (!b.empty()) { sRg.tool = RT_JOINT; sRg.sel.clear(); pick(b, true); changed(); return true; }
             }
             if (!shift && !sRg.sel.empty()) { sRg.sel.clear(); changed(); }
             return false;
         }
-        if (sRg.tool == RT_JOINT && rc.stage >= 1)
+        if (sRg.tool == RT_JOINT && sc.stage >= 1)
         {
             bool onJoint = false;
-            const std::string b = rigBoneAt(*o, rc, x, y, &onJoint);
+            const std::string b = rigBoneAt(*so, sc, x, y, &onJoint);
             if (!b.empty())
             {
                 pick(b, true);
@@ -19436,16 +19910,17 @@ namespace
             return false;
         }
         // the weight brushes: a click on a joint's ball picks its bone; Shift+click picks a bone by its shape
-        if (rc.stage >= 1)
+        if (sc.stage >= 1)
         {
             bool onJoint = false;
-            const std::string b = rigBoneAt(*o, rc, x, y, &onJoint);
+            const std::string b = rigBoneAt(*so, sc, x, y, &onJoint);
             if (!b.empty() && (shift || onJoint)) { sRg.bone = b; sRg.sel = { b }; rigWeightsDirty(); sL.hint = "Bone: " + b; changed(); return true; }
         }
         if (rc.stage < 2 || !sRg.over || sRg.bone.empty()) return false;
         if (sRg.test || sRg.posing) { sL.hint = "Stop the test / pose first: the brushes paint the mesh as it rests (Esc)."; changed(); return true; }
+        if (rc.role == ROLE_STATIC) { sL.hint = o->name + " is not rigged (worn on an attachment point): its role decides where it goes, not weights."; changed(); return true; }
         pushUndo();
-        rigEdit(*o);
+        rigPartOwn(rigEdit(*o), *o);
         sRg.stroke = std::const_pointer_cast<RigObj>(o->rig);
         sRg.strokePiece = rigPieceOfFace(*o, h.face);
         sRg.drag = 3;
@@ -19482,32 +19957,48 @@ namespace
         return false;
     }
 
+    void rigPartsSync();
     void rigIdle()
     {
         if (const Obj* ao = activeObj())
             if (ao->id != sRg.selObj)
             {
+                // another part of the same character keeps the test, the pose and the bone shown
+                const U32 body = rigBodyOf(ao)->id;
                 sRg.selObj = ao->id;
                 sRg.sel.clear();
-                rigTestStop();
-                rigPoseStop();
-                sRg.bone.clear();
+                if (body != sRg.selBody)
+                {
+                    sRg.selBody = body;
+                    rigTestStop();
+                    rigPoseStop();
+                    sRg.bone.clear();
+                }
                 rigWeightsDirty();
             }
         if (sRg.job && sRg.job->done) rigBindFinish();
         if (sRg.job) changed();   // the progress
+        rigPartsSync();
         if (sRg.test)
         {
-            Obj* o = rigObj();
+            Obj* o = rigBodyOf(rigObj());
             if (!o || !o->rig || o->rig->stage < 2 || sWS != WS_RIG) { rigTestStop(); return; }
-            if (rigPose(*o, *o->rig, sRg.posed)) sRg.posedObj = o->id;
+            RigBones b;
+            if (rigAvatarBones(*o->rig, b)) rigPoseAll(*o, b);
         }
         else if (sRg.posing)
         {
-            Obj* o = rigObj();
+            Obj* o = rigBodyOf(rigObj());
             if (!o || !o->rig || o->rig->stage < 2 || sWS != WS_RIG) { rigPoseStop(); return; }
-            const U32 v = sRg.poseVer * 7919u + o->ver * 31u + (U32)(uintptr_t)o->rig.get();
-            if (v != sRg.posedVer || sRg.posedObj != o->id) { rigPoseCompute(*o, *o->rig); sRg.posedVer = v; }
+            U32 v = sRg.poseVer * 7919u;
+            for (const Obj* m : rigMembers(*o)) v = v * 31u + m->ver * 131u + (U32)(uintptr_t)m->rig.get();
+            if (v != sRg.posedVer || sRg.posedObj != o->id)
+            {
+                RigBones b;
+                rigPoseBones(*o->rig, b);
+                rigPoseAll(*o, b);
+                sRg.posedVer = v;
+            }
         }
     }
 
@@ -19518,7 +20009,7 @@ namespace
         gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
         LLGLDisable depth(GL_DEPTH_TEST);
         mapOverlay();
-        Obj* o = rigObj();
+        Obj* o = rigBodyOf(rigObj());   // a part shows its character's skeleton and markers (the body's)
         if (!o || !o->rig || mapOn()) return;
         const RigObj& r = *o->rig;
         auto colorOf = [](const std::string& id) -> LLColor4
@@ -19668,6 +20159,7 @@ namespace
         std::map<std::array<S32, 3>, S32> pointAt;
         for (size_t v = 0; v < o.mesh.p.size(); ++v)
             pointAt[{ { ll_round(o.mesh.p[v].x * 1e5f), ll_round(o.mesh.p[v].y * 1e5f), ll_round(o.mesh.p[v].z * 1e5f) } }] = (S32)v;
+        const RigXf xf = rigXf(o, r);
         MGRig::Mesh m;
         m.name = o.name;
         m.skinJoints = r.skin.joints;
@@ -19682,8 +20174,8 @@ namespace
             for (size_t v = 0; v < nv; ++v)
             {
                 const V3 lp(sub.pos[v * 3], sub.pos[v * 3 + 1], sub.pos[v * 3 + 2]);
-                const V3 rp = MR::toRig(r.frame, lp);
-                const V3 rn = sub.nrm.size() >= v * 3 + 3 ? MR::dirToRig(r.frame, V3(sub.nrm[v * 3], sub.nrm[v * 3 + 1], sub.nrm[v * 3 + 2])) : V3(0.f, 0.f, 1.f);
+                const V3 rp = rigTo(xf, lp);
+                const V3 rn = sub.nrm.size() >= v * 3 + 3 ? rigDirTo(xf, V3(sub.nrm[v * 3], sub.nrm[v * 3 + 1], sub.nrm[v * 3 + 2])) : V3(0.f, 0.f, 1.f);
                 m.pos.insert(m.pos.end(), { rp.x, rp.y, rp.z });
                 m.nrm.insert(m.nrm.end(), { rn.x, rn.y, rn.z });
                 if (sub.uv.size() >= v * 2 + 2) m.uv.insert(m.uv.end(), { sub.uv[v * 2], sub.uv[v * 2 + 1] });
@@ -19772,9 +20264,53 @@ namespace
         s["bodies"] = bodies;
         s["map"] = mapLLSD();
         s["importing"] = importBusy();
+        // characters in the scene (bodies an object can join) and the part roles
+        LLSD chars = LLSD::emptyArray();
+        for (const auto& x : sL.objs) if (x.rig && !x.rig->owner) chars.append(x.name);
+        s["characters"] = chars;
+        LLSD roles = LLSD::emptyArray();
+        for (S32 i = ROLE_SKIN; i < ROLE_COUNT; ++i) roles.append(LLSD().with("id", ROLE_IDS[i]).with("name", ROLE_NAMES[i]).with("tip", ROLE_TIPS[i]));
+        s["roles"] = roles;
         const Obj* o = activeObj();
+        if (o) s["roleGuess"] = ROLE_IDS[rigRoleGuess(o->name)];
         if (!o || !o->rig) { s["has"] = false; return s; }
         const RigObj& r = *o->rig;
+        const Obj* bo = rigBodyOf(o);
+        s["isPart"] = bo != o;
+        s["bodyName"] = bo->name;
+        s["role"] = ROLE_IDS[llclamp(r.role, 0, ROLE_COUNT - 1)];
+        s["roleName"] = ROLE_NAMES[llclamp(r.role, 0, ROLE_COUNT - 1)];
+        s["partBone"] = r.partBone;
+        s["stiff"] = r.stiff;
+        s["group"] = r.group;
+        s["attach"] = r.attach;
+        { const Obj* px = rigFind(r.proxy); s["proxy"] = px ? px->name : std::string(); }
+        // the character: the body first, then its parts
+        LLSD parts = LLSD::emptyArray();
+        for (const Obj* m : rigMembers(*const_cast<Obj*>(bo)))
+        {
+            const RigObj& mr = *m->rig;
+            LLSD e;
+            e["name"] = m->name;
+            e["role"] = ROLE_IDS[llclamp(mr.role, 0, ROLE_COUNT - 1)];
+            e["roleName"] = ROLE_NAMES[llclamp(mr.role, 0, ROLE_COUNT - 1)];
+            e["active"] = m == o;
+            e["bound"] = mr.stage >= 2;
+            e["hidden"] = m->hidden;
+            e["group"] = mr.group;
+            if ((mr.role == ROLE_RIGID || mr.role == ROLE_STATIC) && mr.stage >= 2) e["bone"] = rigDominantBone(mr.skin);
+            if (mr.role == ROLE_STATIC) e["attach"] = mr.attach;
+            parts.append(e);
+        }
+        s["parts"] = parts;
+        LLSD join = LLSD::emptyArray();
+        for (const auto& x : sL.objs)
+        {
+            if (&x == bo || x.mesh.p.empty() || x.hidden || (x.rig && (x.rig->owner == bo->id || !rigPartsOf(x).empty()))) continue;
+            if (x.name.size() > 5 && x.name.compare(x.name.size() - 5, 5, "_PHYS") == 0) continue;
+            join.append(x.name);
+        }
+        s["joinable"] = join;
         s["has"] = true;
         s["object"] = o->name;
         s["stage"] = r.stage;
@@ -19787,17 +20323,18 @@ namespace
         s["facing"] = r.frame.facing;
         s["body"] = r.body;
         s["rigid"] = r.rigid;
-        s["stale"] = r.stalePos;
+        s["stale"] = bo->rig->stalePos;
+        const RigObj& br = *bo->rig;   // the markers are the body's
         LLSD mk = LLSD::emptyArray();
-        for (const auto* d : rigMarkerList(r))
+        for (const auto* d : rigMarkerList(br))
         {
             LLSD e;
-            e["id"] = d->id; e["label"] = MR::markerLabel(*d, r.body); e["tip"] = MR::markerTip(*d, r.body); e["set"] = (S32)d->set; e["finger"] = d->finger;
-            e["placed"] = r.markers.count(d->id) > 0;
+            e["id"] = d->id; e["label"] = MR::markerLabel(*d, br.body); e["tip"] = MR::markerTip(*d, br.body); e["set"] = (S32)d->set; e["finger"] = d->finger;
+            e["placed"] = br.markers.count(d->id) > 0;
             mk.append(e);
         }
         s["markers"] = mk;
-        s["joints"] = (S32)r.joints.size();
+        s["joints"] = (S32)br.joints.size();
         if (r.stage >= 2)
         {
             std::vector<S32> cnt(r.skin.joints.size(), 0);
@@ -19840,7 +20377,7 @@ namespace
         if (a.has("posing"))
         {
             const bool on = a["posing"].asBoolean();
-            Obj* po = rigObj();
+            Obj* po = rigBodyOf(rigObj());
             if (on && (!po || !po->rig || po->rig->stage < 2)) return fail("bind first: Pose bends the mesh by its weights");
             if (on) { rigTestStop(); sRg.posing = true; sRg.tool = RT_JOINT; ++sRg.poseVer; sL.hint = "Pose: click a bone, turn it with the gizmo's rings; the mesh bends with its weights. Only a preview: the rig is unchanged."; }
             else rigPoseStop();
@@ -19851,7 +20388,7 @@ namespace
         if (a.has("step"))
         {
             // the top bar's steps (keys 1-5)
-            Obj* so = rigObj();
+            Obj* so = rigBodyOf(rigObj());
             const S32 st = (S32)a["step"].asInteger();
             const S32 stage = so && so->rig ? so->rig->stage : -1;
             if (st == 0) return rigCmd(stage < 0 ? LLSD().with("op", "start") : LLSD().with("tool", (S32)RT_MARKER).with("posing", false));
@@ -19871,11 +20408,12 @@ namespace
             return st;
         }
         Obj* o = rigObj();
-        // the rig's own options
-        if (o && o->rig && (a.has("sets") || a.has("fingers") || a.has("faceWeights") || a.has("keepProportions") || a.has("fitted") || a.has("animesh") || a.has("facing") || a.has("rigid")))
+        Obj* so = rigBodyOf(o);   // the character's skeleton: the body's, for a part too
+        // the rig's own options (a character's are its body's)
+        if (so && so->rig && (a.has("sets") || a.has("fingers") || a.has("faceWeights") || a.has("keepProportions") || a.has("fitted") || a.has("animesh") || a.has("facing") || a.has("rigid")))
         {
             pushUndo();
-            RigObj* r = rigEdit(*o);
+            RigObj* r = rigEdit(*so);
             const unsigned was = r->sets;
             const S32 wasF = r->fingers;
             if (a.has("sets")) r->sets = (U32)a["sets"].asInteger() & MR::SET_ALL;
@@ -19893,10 +20431,41 @@ namespace
                 MR::Frame f = r->frame;
                 MR::Points g;
                 std::string err;
-                if (MR::guessMarkers(o->mesh, f, r->sets, r->fingers, r->body, g, err))
+                if (MR::guessMarkers(so->mesh, f, r->sets, r->fingers, r->body, g, err))
                     for (const auto& kv : g) if (!r->markers.count(kv.first) || a.has("facing")) r->markers[kv.first] = kv.second;
                 if (a.has("facing")) r->frame = f;
             }
+            sL.dirty = true;
+        }
+        // a part's own settings: its role, its bone, how stiff, its upload group
+        if (o && o->rig && o->rig->owner && (a.has("role") || a.has("partBone") || a.has("stiff") || a.has("group") || a.has("attach") || a.has("proxy")) && !a.has("op"))
+        {
+            pushUndo();
+            RigObj* r = rigEdit(*o);
+            if (a.has("role")) { const S32 ro = a["role"].isString() ? roleFromId(a["role"].asString()) : (S32)a["role"].asInteger(); if (ro < ROLE_SKIN || ro >= ROLE_COUNT) return fail("role: skin soft rigid static own"); r->role = ro; }
+            if (a.has("partBone")) { const std::string b = a["partBone"].asString(); if (!b.empty() && rigSkel().find(b) < 0) return fail("partBone: a Second Life bone (mHead, mEyeLeft...)"); r->partBone = b; }
+            if (a.has("stiff")) r->stiff = llclamp((F32)a["stiff"].asReal(), 0.f, 1.f);
+            if (a.has("group")) r->group = a["group"].asString();
+            if (a.has("attach")) r->attach = a["attach"].asString();
+            if (a.has("proxy"))
+            {
+                const std::string pn = a["proxy"].asString();
+                r->proxy = 0;
+                if (!pn.empty())
+                {
+                    const S32 pi = aiFind(pn);
+                    if (pi < 0 || sL.objs[(size_t)pi].id == o->id || rigBodyOf(&sL.objs[(size_t)pi]) != so) return fail("proxy: another part of " + so->name);
+                    r->proxy = sL.objs[(size_t)pi].id;
+                }
+            }
+            // the weights again from the new role (own weights keep theirs; a moved anchor or bone counts)
+            if (a.has("role") || a.has("partBone") || a.has("stiff") || a.has("proxy"))
+            {
+                if (r->role == ROLE_STATIC || a.has("partBone")) r->attach.clear();
+                rigPartBind(*o);
+                if (o->rig->stage >= 2) sL.hint = rigPartLine(*o) + (o->rig->role == ROLE_STATIC ? ", worn on " + o->rig->attach : std::string()) + ".";
+            }
+            rigWeightsDirty();
             sL.dirty = true;
         }
         LLSD res = LLSD().with("ok", true);
@@ -19907,7 +20476,7 @@ namespace
             {
                 const bool on = !a.has("on") || a["on"].asBoolean();
                 if (!on) rigTestStop();
-                else if (!o || !o->rig || o->rig->stage < 2) return fail("bind first");
+                else if (!so || !so->rig || so->rig->stage < 2) return fail("bind first");
                 else
                 {
                     rigPoseStop();
@@ -19926,28 +20495,136 @@ namespace
                     sL.hint = "Testing on your avatar: pick a motion, look from every side. Esc or T ends the test.";
                 }
             }
+            else if (op == "select")
+            {
+                // a member of the character (the parts list)
+                const S32 i = aiFind(a["name"]);
+                if (i < 0) return fail("name: an object of the scene");
+                selectObjectsNone();
+                sL.objs[(size_t)i].sel = true;
+                sL.active = i;
+            }
             else if (!o) return fail("no_object");
+            else if ((op == "start" || op == "new") && so != o) return fail(o->name + " is a part of " + so->name + ": Start works on the body (or Leave the character first)");
             else if (op == "start" || op == "new") { pushUndo(); rigStart(*o, a); sL.dirty = true; }
-            else if (op == "remove") { pushUndo(); rigTestStop(); o->rig.reset(); sL.hint = "Rig removed."; sL.dirty = true; }
+            else if (op == "remove")
+            {
+                pushUndo();
+                rigTestStop();
+                rigPoseStop();
+                size_t n = 0;
+                if (so == o) for (Obj* p : rigPartsOf(*o)) { p->rig.reset(); ++n; }
+                o->rig.reset();
+                sL.hint = n ? "Rig removed from the character (" + std::to_string(n) + (n == 1 ? " part" : " parts") + " with it)." : std::string("Rig removed.");
+                sL.dirty = true;
+            }
+            else if (op == "join" || op == "join_all")
+            {
+                // parts of a character: the body's skeleton, each part's weights from its role
+                if (op == "join_all")
+                {
+                    if (!so->rig) return fail("start a rig first (op start)");
+                    pushUndo();
+                    size_t n = 0;
+                    std::string why;
+                    for (auto& x : sL.objs)
+                    {
+                        if (&x == so || x.hidden || x.mesh.p.empty() || (x.rig && x.rig->owner == so->id)) continue;
+                        if (x.rig && !rigPartsOf(x).empty()) continue;
+                        if (x.name.size() > 5 && x.name.compare(x.name.size() - 5, 5, "_PHYS") == 0) continue;
+                        const std::string e = rigJoin(x, *so, -1);
+                        if (e.empty()) ++n; else why = e;
+                    }
+                    sL.hint = n ? std::to_string(n) + (n == 1 ? " part" : " parts") + " joined " + so->name + ": each takes its weights by its role (check them in Parts)."
+                                : "No other object to join" + (why.empty() ? std::string(".") : " (" + why + ").");
+                }
+                else
+                {
+                    const S32 bi = aiFind(a["body"]);
+                    if (bi < 0) return fail("body: the character's body (an object with a rig)");
+                    Obj& body = sL.objs[(size_t)bi];
+                    pushUndo();
+                    const std::string e = rigJoin(*o, *rigBodyOf(&body), a.has("role") ? roleFromId(a["role"].asString()) : -1);
+                    if (!e.empty()) return fail(e);
+                    sL.hint = rigPartLine(*o) + ", part of " + rigBodyOf(&body)->name + ".";
+                }
+                rigWeightsDirty();
+                sL.dirty = true;
+            }
+            else if (op == "copy_from")
+            {
+                // weights from another bound object: this one joins its character (one skeleton for both),
+                // each point taking the weights of that object's surface under it
+                const S32 si = aiFind(a["object"]);
+                if (si < 0 || !sL.objs[(size_t)si].rig || sL.objs[(size_t)si].rig->stage < 2 || sL.objs[(size_t)si].id == o->id) return fail("object: another bound object");
+                Obj& src = sL.objs[(size_t)si];
+                Obj* body = rigBodyOf(&src);
+                if (body == o) return fail(o->name + " is the body of " + src.name + ": copy the other way round");
+                pushUndo();
+                const std::string e = rigJoin(*o, *body, ROLE_SKIN);
+                if (!e.empty()) return fail(e);
+                RigObj* r = rigEdit(*o);
+                r->proxy = &src != body ? src.id : 0;
+                rigPartBind(*o);
+                rigWeightsDirty();
+                sL.hint = "Weights copied from " + src.name + ": " + o->name + " is a part of " + body->name + " now, on its skeleton (Parts lists the character).";
+                sL.dirty = true;
+            }
+            else if (op == "add_part")
+            {
+                // another object of the scene becomes a part of this body
+                if (so != o) return fail("select the body first (" + so->name + ")");
+                const S32 pi = aiFind(a["object"]);
+                if (pi < 0) return fail("object: an object of the scene");
+                Obj& p = sL.objs[(size_t)pi];
+                pushUndo();
+                const std::string e = rigJoin(p, *o, a.has("role") ? roleFromId(a["role"].asString()) : -1);
+                if (!e.empty()) return fail(e);
+                rigWeightsDirty();
+                sL.hint = rigPartLine(p) + ", part of " + o->name + ".";
+                sL.dirty = true;
+            }
             else if (!o->rig) return fail("start a rig first (op start)");
+            else if (op == "leave")
+            {
+                if (so == o) return fail("it is not a part of a character");
+                pushUndo();
+                RigObj* r = rigEdit(*o);
+                r->owner = 0;
+                r->role = ROLE_BODY;
+                r->proxy = 0;
+                sL.hint = o->name + " left " + so->name + ": it keeps its weights and the skeleton as they were.";
+                sL.dirty = true;
+            }
+            else if (op == "part_bind")
+            {
+                if (so == o) return fail("it is not a part of a character");
+                pushUndo();
+                RigObj* r = rigEdit(*o);
+                if (r->role == ROLE_OWN) r->role = ROLE_SKIN;   // asked to weight it again: from the body
+                rigPartBind(*o);
+                rigWeightsDirty();
+                sL.hint = rigPartLine(*o) + ".";
+                sL.dirty = true;
+            }
             else if (op == "next_marker")
             {
-                const auto list = rigMarkerList(*o->rig);
+                const auto list = rigMarkerList(*so->rig);
                 if (list.empty()) return fail("no markers");
                 size_t i = 0;
                 for (size_t k = 0; k < list.size(); ++k) if (sRg.marker == list[k]->id) i = (k + 1) % list.size();
                 sRg.marker = list[i]->id;
                 sRg.sel = { sRg.marker };
                 sRg.tool = RT_MARKER;
-                sL.hint = MR::markerLabel(*list[i], o->rig->body) + ": " + MR::markerTip(*list[i], o->rig->body);
+                sL.hint = MR::markerLabel(*list[i], so->rig->body) + ": " + MR::markerTip(*list[i], so->rig->body);
             }
             else if (op == "guess")
             {
                 pushUndo();
-                RigObj* r = rigEdit(*o);
+                RigObj* r = rigEdit(*so);
                 MR::Points g;
                 std::string err;
-                if (!MR::guessMarkers(o->mesh, r->frame, r->sets, r->fingers, r->body, g, err)) return fail(err);
+                if (!MR::guessMarkers(so->mesh, r->frame, r->sets, r->fingers, r->body, g, err)) return fail(err);
                 r->markers = g;
                 sL.hint = "Markers guessed again.";
             }
@@ -19957,9 +20634,9 @@ namespace
                 if (!d) return fail("unknown marker " + a["id"].asString());
                 if (!a["pos"].isArray()) return fail("pos: [x, y, z]");
                 pushUndo();
-                RigObj* r = rigEdit(*o);
-                V3 local = a["scene"].asBoolean() ? aiPointLocal(*o, a["pos"]) : llsdV3(a["pos"]);
-                if (a["midpoint"].asBoolean()) { V3 mid; if (MR::midpoint(o->mesh, local, MR::dirFromRig(r->frame, V3(1.f, 0.f, 0.f)), mid)) local = mid; }
+                RigObj* r = rigEdit(*so);
+                V3 local = a["scene"].asBoolean() ? aiPointLocal(*so, a["pos"]) : llsdV3(a["pos"]);
+                if (a["midpoint"].asBoolean()) { V3 mid; if (MR::midpoint(so->mesh, local, MR::dirFromRig(r->frame, V3(1.f, 0.f, 0.f)), mid)) local = mid; }
                 r->markers[d->id] = local;
                 if ((!a.has("sym") || a["sym"].asBoolean()) && *d->mirror) r->markers[d->mirror] = MR::mirrorPoint(r->frame, local);
                 sRg.marker = d->id;
@@ -19967,7 +20644,7 @@ namespace
             else if (op == "mirror_markers")
             {
                 pushUndo();
-                RigObj* r = rigEdit(*o);
+                RigObj* r = rigEdit(*so);
                 const bool l2r = !a.has("from") || a["from"].asString() != "right";
                 for (const auto* d : rigMarkerList(*r))
                 {
@@ -19977,17 +20654,17 @@ namespace
                     if (src && it != r->markers.end() && *d->mirror) r->markers[d->mirror] = MR::mirrorPoint(r->frame, it->second);
                 }
             }
-            else if (op == "fit") { pushUndo(); const LLSD f = rigFit(*o); if (f.has("ok") && !f["ok"].asBoolean()) return f; }
-            else if (op == "bind") { const LLSD b = rigBind(*o, a); if (b.has("ok") && !b["ok"].asBoolean()) return b; res["started"] = true; }
+            else if (op == "fit") { pushUndo(); const LLSD f = rigFit(*so); if (f.has("ok") && !f["ok"].asBoolean()) return f; }
+            else if (op == "bind") { const LLSD b = rigBind(*so, a); if (b.has("ok") && !b["ok"].asBoolean()) return b; res["started"] = true; }
             else if (op == "cancel") { if (sRg.job) sRg.job->cancel = true; }
             else if (op == "joint")
             {
-                if (o->rig->stage < 1) return fail("fit first");
+                if (so->rig->stage < 1) return fail("fit first");
                 const std::string b = a["bone"].asString();
-                if (!o->rig->joints.count(b) || !a["pos"].isArray()) return fail("bone: a fitted bone, pos: [x, y, z]");
+                if (!so->rig->joints.count(b) || !a["pos"].isArray()) return fail("bone: a fitted bone, pos: [x, y, z]");
                 pushUndo();
-                RigObj* r = rigEdit(*o);
-                r->joints[b] = MR::toRig(r->frame, a["scene"].asBoolean() ? aiPointLocal(*o, a["pos"]) : llsdV3(a["pos"]));
+                RigObj* r = rigEdit(*so);
+                r->joints[b] = MR::toRig(r->frame, a["scene"].asBoolean() ? aiPointLocal(*so, a["pos"]) : llsdV3(a["pos"]));
                 if (r->stage >= 2) MR::setBinds(r->skin, rigSkel(), r->joints);
             }
             else if (o->rig->stage < 2) return fail("bind first");
@@ -19995,6 +20672,7 @@ namespace
             {
                 pushUndo();
                 RigObj* r = rigEdit(*o);
+                rigPartOwn(r, *o);
                 const std::vector<MR::Tri> T = MR::triangles(o->mesh);
                 std::string h;
                 if (op == "smooth") { MGCreatorWeights::smooth(r->skin, T, llclamp((S32)(a.has("passes") ? a["passes"].asInteger() : 2), 1, 20), a.has("amount") ? llclamp(a["amount"].asReal(), 0.05, 1.0) : 0.5); h = "Weights smoothed."; }
@@ -20013,36 +20691,24 @@ namespace
                 sL.hint = h;
                 sL.dirty = true;
             }
-            else if (op == "copy_from")
-            {
-                // another rigged object of the scene: each point takes the nearest of its surface's weights
-                const S32 si = aiFind(a["object"]);
-                if (si < 0 || !sL.objs[(size_t)si].rig || sL.objs[(size_t)si].rig->stage < 2 || sL.objs[(size_t)si].id == o->id) return fail("object: another bound object");
-                const Obj& src = sL.objs[(size_t)si];
-                pushUndo();
-                RigObj* r = rigEdit(*o);
-                // both in this rig's space: the source's points carried through the scene
-                std::vector<V3> sp;
-                for (const V3& p : src.mesh.p) sp.push_back(MR::toRig(r->frame, toLocal(*o, toAgent(src, p))));
-                MR::Skin s;
-                MR::transfer(sp, MR::triangles(src.mesh), src.rig->skin, rigPoints(*o, *r), s);
-                r->skin = s;
-                MR::setBinds(r->skin, rigSkel(), r->joints);
-                rigWeightsDirty();
-                sL.hint = "Weights copied from " + src.name + ".";
-                sL.dirty = true;
-            }
             else if (op == "export") rigExport(*o, false);
             else if (op == "upload") rigExport(*o, true);
             else if (op == "check") { res["issues"] = rigLLSD()["issues"]; }
-            else if (op == "copy_body" || op == "copy_devkit" || op == "to_fitted" || op == "from_fitted" || op == "hands_classic" || op == "hands_bento" || op == "face_off" || op == "to_sl_shape" ||
-                     op == "export_gltf" || op == "try_on")
+            else if (op == "copy_body" || op == "copy_devkit" || op == "export_gltf" || op == "try_on")
             {
+                // the object's own weights (a part painted from a devkit keeps them)
+                if ((op == "copy_body" || op == "copy_devkit") && o->rig->role == ROLE_STATIC) return fail(o->name + " is not rigged (its role): give it another role first");
                 const LLSD x = rigExtra(op, *o, a);
                 if (x.has("ok") && !x["ok"].asBoolean()) return x;
                 if (x.has("path")) res["path"] = x["path"];
             }
-            else return fail("op: start remove guess marker mirror_markers fit bind cancel joint test smooth fill limit prune mirror normalize copy_from export upload check copy_body copy_devkit to_fitted from_fitted hands_classic face_off to_sl_shape export_gltf try_on map_*");
+            else if (op == "to_fitted" || op == "from_fitted" || op == "hands_classic" || op == "hands_bento" || op == "face_off" || op == "to_sl_shape")
+            {
+                // the character's: the body and every part with it
+                const LLSD x = rigExtra(op, *so, a);
+                if (x.has("ok") && !x["ok"].asBoolean()) return x;
+            }
+            else return fail("op: start remove join join_all leave part_bind guess marker mirror_markers fit bind cancel joint test smooth fill limit prune mirror normalize copy_from export upload check copy_body copy_devkit to_fitted from_fitted hands_classic face_off to_sl_shape export_gltf try_on map_*");
         }
         sSaveUI = true;
         changed();
@@ -20052,6 +20718,57 @@ namespace
     }
 
     // ---- projects: the rig as one line of text ("x rig ...")
+    // a name as one token ("-": none)
+    std::string rigTok(const std::string& s)
+    {
+        if (s.empty()) return "-";
+        std::string o;
+        for (char c : s)
+        {
+            if (c == '%') o += "%25";
+            else if (c == ' ' || c == '\t' || c == '\n' || c == '\r') o += "%20";
+            else o += c;
+        }
+        return o == "-" ? std::string("%2D") : o;
+    }
+    std::string rigUntok(const std::string& t)
+    {
+        if (t == "-") return std::string();
+        std::string o;
+        for (size_t i = 0; i < t.size(); ++i)
+        {
+            if (t[i] == '%' && i + 2 < t.size())
+            {
+                const std::string h = t.substr(i + 1, 2);
+                if (h == "20") { o += ' '; i += 2; continue; }
+                if (h == "25") { o += '%'; i += 2; continue; }
+                if (h == "2D") { o += '-'; i += 2; continue; }
+            }
+            o += t[i];
+        }
+        return o;
+    }
+    // after a project is read: each part finds its body (and proxy) by name
+    void rigResolveNames()
+    {
+        auto byName = [](const Obj& self, const std::string& n) -> U32
+        {
+            for (const auto& y : sL.objs) if (&y != &self && y.name == n) return y.id;
+            return 0;
+        };
+        for (auto& x : sL.objs)
+        {
+            if (!x.rig || (x.rig->ownerName.empty() && x.rig->proxyName.empty())) continue;
+            auto r = std::make_shared<RigObj>(*x.rig);
+            r->owner = r->ownerName.empty() ? 0 : byName(x, r->ownerName);
+            r->proxy = r->proxyName.empty() ? 0 : byName(x, r->proxyName);
+            r->ownerName.clear();
+            r->proxyName.clear();
+            if (!r->owner) r->role = ROLE_BODY;
+            x.rig = r;
+            r->bindPos = rigPoints(x, *r);   // its points through its body's place now
+        }
+    }
     std::string rigToText(const RigObj& r)
     {
         std::ostringstream s;
@@ -20069,6 +20786,14 @@ namespace
         {
             s << " " << w.size();
             for (const auto& jw : w) s << " " << jw.first << " " << jw.second;
+        }
+        // a part of a character: its role, its body and proxy by name, its bone, stiffness, group, attachment
+        if (r.owner)
+        {
+            const Obj* b = rigFind(r.owner);
+            const Obj* px = rigFind(r.proxy);
+            s << " P " << r.role << " " << rigTok(b ? b->name : std::string()) << " " << rigTok(r.partBone) << " " << r.stiff << " " << rigTok(r.group) << " "
+              << rigTok(r.attach) << " " << rigTok(px ? px->name : std::string());
         }
         return s.str();
     }
@@ -20099,6 +20824,24 @@ namespace
             for (size_t k = 0; k < c && s; ++k) { int j = 0; double w = 0.0; s >> j >> w; r->skin.weights[v].push_back({ j, w }); }
         }
         if (!s && r->stage >= 2) return nullptr;
+        // a part (older projects end at the weights)
+        std::string pt;
+        if (s >> pt && pt == "P")
+        {
+            std::string owner, bone, group, attach, proxy;
+            S32 role = ROLE_SKIN;
+            F32 stiff = 0.5f;
+            if (s >> role >> owner >> bone >> stiff >> group >> attach >> proxy)
+            {
+                r->role = llclamp(role, (S32)ROLE_SKIN, (S32)ROLE_COUNT - 1);
+                r->ownerName = rigUntok(owner);
+                r->partBone = rigUntok(bone);
+                r->stiff = llclamp(stiff, 0.f, 1.f);
+                r->group = rigUntok(group);
+                r->attach = rigUntok(attach);
+                r->proxyName = rigUntok(proxy);
+            }
+        }
         MR::setBinds(r->skin, rigSkel(), r->joints);
         r->topo = topoSig(o.mesh);
         r->bindPos = rigPoints(o, *r);
@@ -20128,7 +20871,9 @@ namespace
         if (!o) return "  >  no object";
         if (!o->rig) return "  >  " + o->name + "  >  not rigged";
         static const char* st[3] = { "markers", "skeleton fitted", "bound" };
-        std::string c = "  >  " + o->name + "  >  " + st[llclamp(o->rig->stage, 0, 2)];
+        const Obj* bo = rigBodyOf(o);
+        std::string c = bo != o ? "  >  " + bo->name + "  >  " + o->name + " (" + ROLE_NAMES[llclamp(o->rig->role, 0, ROLE_COUNT - 1)] + ")  >  " + st[llclamp(o->rig->stage, 0, 2)]
+                                : "  >  " + o->name + "  >  " + st[llclamp(o->rig->stage, 0, 2)];
         if (sRg.test) c += "  >  testing" + (sRg.animName.empty() ? std::string() : ": " + sRg.animName);
         else if (o->rig->stage >= 2 && !sRg.bone.empty()) c += "  >  " + sRg.bone;
         return c;
@@ -20141,6 +20886,7 @@ namespace
         if (!o) return "Click the character to rig (or Model: add or import it first).";
         if (!o->rig) return std::string("1 Start (") + MR::bodyDef(sRg.body).name + "): markers on the joints from a first guess. It should face the front view (Numpad 1).";
         if (sRg.job) return "Binding: weights from the nearest bones over the surface...";
+        if (rigIsPart(o) && o->rig->stage < 2) return o->name + " is a part of " + rigBodyOf(o)->name + ": place the body's markers and bind the body; this part takes its weights with it.";
         if (o->rig->stage == 0) return "Drag each marker onto its joint (N: the next one), front view (Numpad 1) then side (Numpad 3); the box shows where it goes. Then 2 Fit.";
         if (o->rig->stage == 1) return "Skeleton fitted: J, then click a bone (Shift: several) and drag its ball or the gizmo (R turns, C takes the bones below). 3 Bind gives the weights.";
         if (sRg.test) return "Testing on your avatar: right-click picks a motion. Look from every side; Esc ends the test.";
@@ -20897,6 +21643,7 @@ namespace
     std::string rigCopyFromFile(Obj& o, const MGCreatorDae::File& src, F32 maxDist)
     {
         RigObj* r = rigEdit(o);
+        rigPartOwn(r, o);   // a part weighted from a devkit keeps those weights
         std::vector<double> flat;
         for (const V3& p : rigPoints(o, *r)) { flat.push_back(p.x); flat.push_back(p.y); flat.push_back(p.z); }
         const MGCreatorWeights::Mat I = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
@@ -21149,35 +21896,46 @@ namespace
         }
         if (op == "to_fitted" || op == "from_fitted" || op == "hands_classic" || op == "face_off")
         {
+            // the body and its parts alike (rigid parts stay on their bone: to fitted leaves them; parts
+            // worn apart have nothing to convert)
             pushUndo();
-            RigObj* r = rigEdit(o);
             std::string h;
-            if (op == "to_fitted")
+            size_t parts = 0;
+            for (Obj* m : rigMembers(o))
             {
-                std::vector<double> flat;
-                for (const V3& p : rigPoints(o, *r)) { flat.push_back(p.x); flat.push_back(p.y); flat.push_back(p.z); }
-                const MGCreatorWeights::Mat I = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
-                const auto st = MGCreatorWeights::toFitted(r->skin, flat, I, rigVolumes(), a.has("amount") ? llclamp(a["amount"].asReal(), 0.05, 1.0) : (F64)r->fittedShare);
-                r->fitted = true;
-                h = std::to_string(st.changed) + " points now follow the shape sliders (fitted mesh).";
-            }
-            else
-            {
-                const size_t c = rigMergeTo(r->skin, [&](const std::string& n) -> std::string
+                if (!m->rig || m->rig->stage < 2 || m->rig->role == ROLE_STATIC) continue;
+                RigObj* r = rigEdit(*m);
+                const bool isBody = m == &o;
+                if (op == "to_fitted")
                 {
-                    const S32 b = sk.find(n);
-                    if (b < 0) return n;
-                    const MR::Bone& B = sk.bones[(size_t)b];
-                    if (op == "from_fitted") return B.volume && B.parent >= 0 ? sk.bones[(size_t)B.parent].name : n;
-                    if (op == "hands_classic") return MR::fingerOf(n) ? (n.find("Left") != std::string::npos ? std::string("mWristLeft") : std::string("mWristRight")) : n;
-                    return MR::setOf(B) == MR::SET_FACE || n == "mEyeLeft" || n == "mEyeRight" ? std::string("mHead") : n;
-                });
-                if (op == "from_fitted") r->fitted = false;
-                if (op == "hands_classic") r->sets &= ~(unsigned)MR::SET_HANDS;
-                if (op == "face_off") { r->faceWeights = false; r->sets &= ~(unsigned)MR::SET_FACE; }
-                h = std::to_string(c) + (op == "from_fitted" ? " points back on the bones only (not fitted)." : (op == "hands_classic" ? " points of the fingers now follow the wrists (no Bento hands)." : " points of the face now follow the head."));
+                    if (!isBody && r->role == ROLE_RIGID) continue;
+                    std::vector<double> flat;
+                    for (const V3& p : rigPoints(*m, *r)) { flat.push_back(p.x); flat.push_back(p.y); flat.push_back(p.z); }
+                    const MGCreatorWeights::Mat I = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+                    const auto st = MGCreatorWeights::toFitted(r->skin, flat, I, rigVolumes(), a.has("amount") ? llclamp(a["amount"].asReal(), 0.05, 1.0) : (F64)r->fittedShare);
+                    r->fitted = true;
+                    if (isBody) h = std::to_string(st.changed) + " points now follow the shape sliders (fitted mesh).";
+                }
+                else
+                {
+                    const size_t c = rigMergeTo(r->skin, [&](const std::string& n) -> std::string
+                    {
+                        const S32 b = sk.find(n);
+                        if (b < 0) return n;
+                        const MR::Bone& B = sk.bones[(size_t)b];
+                        if (op == "from_fitted") return B.volume && B.parent >= 0 ? sk.bones[(size_t)B.parent].name : n;
+                        if (op == "hands_classic") return MR::fingerOf(n) ? (n.find("Left") != std::string::npos ? std::string("mWristLeft") : std::string("mWristRight")) : n;
+                        return MR::setOf(B) == MR::SET_FACE || n == "mEyeLeft" || n == "mEyeRight" ? std::string("mHead") : n;
+                    });
+                    if (op == "from_fitted") r->fitted = false;
+                    if (op == "hands_classic") r->sets &= ~(unsigned)MR::SET_HANDS;
+                    if (op == "face_off") { r->faceWeights = false; r->sets &= ~(unsigned)MR::SET_FACE; }
+                    if (isBody) h = std::to_string(c) + (op == "from_fitted" ? " points back on the bones only (not fitted)." : (op == "hands_classic" ? " points of the fingers now follow the wrists (no Bento hands)." : " points of the face now follow the head."));
+                }
+                MR::setBinds(r->skin, sk, r->joints);
+                if (!isBody) ++parts;
             }
-            MR::setBinds(r->skin, sk, r->joints);
+            if (parts) h += " " + std::to_string(parts) + (parts == 1 ? " part" : " parts") + " too.";
             rigWeightsDirty();
             sL.hint = h;
             sL.dirty = true;
@@ -21240,6 +21998,8 @@ namespace
             r->skin = out;
             MR::setBinds(r->skin, sk, r->joints);
             MGCreatorWeights::limit(r->skin, 4, 0.01);
+            // gloves, sleeves, rings: the parts that follow the skin take the new hands too
+            for (Obj* p : rigPartsOf(o)) if (p->rig->role == ROLE_SKIN || p->rig->role == ROLE_SOFT) rigPartBind(*p);
             rigWeightsDirty();
             sL.hint = std::to_string(changed) + " hand points now follow the fingers (Bento hands). Check the finger markers and joints, then the weights.";
             sL.dirty = true;
@@ -21251,6 +22011,7 @@ namespace
             if (!o.rig->keepProportions) return fail("it has Second Life's shape already");
             pushUndo();
             RigObj* r = rigEdit(o);
+            const MR::Points was = r->joints;
             std::vector<V3> P = rigPoints(o, *r);
             MR::straighten(sk, r->joints, true, r->skin, P, r->notes);
             for (size_t i = 0; i < o.mesh.p.size() && i < P.size(); ++i) o.mesh.p[i] = MR::fromRig(r->frame, P[i]);
@@ -21260,6 +22021,25 @@ namespace
             r->topo = topoSig(o.mesh);
             r->bindPos = rigPoints(o, *r);
             r->ver = o.ver;
+            // every part takes the same new proportions (the same joints move it)
+            for (Obj* p : rigPartsOf(o))
+            {
+                if (!p->rig || p->rig->stage < 2) continue;
+                RigObj* pr = rigEdit(*p);
+                MR::Points jc = was;
+                std::vector<V3> PP = rigPoints(*p, *pr);
+                std::vector<std::string> nn;
+                MR::straighten(sk, jc, true, pr->skin, PP, nn);
+                const RigXf x = rigXf(*p, *pr);
+                for (size_t i = 0; i < p->mesh.p.size() && i < PP.size(); ++i) p->mesh.p[i] = rigFrom(x, PP[i]);
+                pr->keepProportions = false;
+                pr->joints = r->joints;
+                MR::setBinds(pr->skin, sk, pr->joints);
+                touch(*p);
+                pr->topo = topoSig(p->mesh);
+                pr->bindPos = PP;
+                pr->ver = p->ver;
+            }
             sL.hint = "It has Second Life's proportions now: no joint positions needed, the shape sliders apply.";
             return LLSD().with("ok", true);
         }
