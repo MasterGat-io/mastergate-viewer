@@ -26,6 +26,14 @@
 #include "mgcreatordae.h"
 #include "mgphonecreator.h"        // Rig: your body as a weight source, Try on in Creator Lab
 #include "llanimationstates.h"
+#include "llagentbenefits.h"       // Rig: the deformer upload
+#include "lldatapacker.h"
+#include "llfloaterperms.h"
+#include "lljoint.h"
+#include "llkeyframemotion.h"
+#include "llquantize.h"
+#include "llviewerassetupload.h"
+#include "llviewermenufile.h"
 
 #include <algorithm>
 #include <cmath>
@@ -193,7 +201,40 @@ namespace
         std::string attach;            // not rigged: the attachment point ("": from its bone)
         U32 proxy = 0;                 // skin / soft: the part whose weights it copies (0: the body's)
         std::string ownerName, proxyName;   // a project being read: resolved once every object is in
+        // each face slot's Bake on Mesh texture (BOM_*, -1: its own) and, once cut, its alpha cut's name
+        S8 bom[MGMesh::MAX_MATERIALS] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+        std::vector<std::string> cuts;
+        bool anyBom() const { for (S8 b : bom) if (b >= 0) return true; return false; }
     };
+    // Bake on Mesh: the avatar's baked textures a face can show (LSL's IMG_USE_BAKED_*)
+    constexpr S32 BOM_COUNT = 11;
+    const char* BOM_IDS[BOM_COUNT] = { "head", "upper", "lower", "eyes", "skirt", "hair", "leftarm", "leftleg", "aux1", "aux2", "aux3" };
+    const char* BOM_NAMES[BOM_COUNT] = { "Head", "Upper body", "Lower body", "Eyes", "Skirt", "Hair", "Left arm", "Left leg", "Aux 1", "Aux 2", "Aux 3" };
+    const char* BOM_LSL[BOM_COUNT] = { "IMG_USE_BAKED_HEAD", "IMG_USE_BAKED_UPPER", "IMG_USE_BAKED_LOWER", "IMG_USE_BAKED_EYES", "IMG_USE_BAKED_SKIRT", "IMG_USE_BAKED_HAIR",
+                                       "IMG_USE_BAKED_LEFTARM", "IMG_USE_BAKED_LEFTLEG", "IMG_USE_BAKED_AUX1", "IMG_USE_BAKED_AUX2", "IMG_USE_BAKED_AUX3" };
+    S32 bomFromId(const std::string& id) { for (S32 i = 0; i < BOM_COUNT; ++i) if (id == BOM_IDS[i]) return i; return -1; }
+    // alpha cuts: the regions a body's faces go in (8 at most, Second Life's faces per mesh)
+    constexpr S32 CUT_COUNT = 8;
+    const char* CUT_NAMES[CUT_COUNT] = { "Head", "Torso", "Hips", "Arms", "Hands", "Thighs", "Calves", "Feet" };
+    const S32 CUT_BOM[CUT_COUNT] = { 0, 1, 2, 1, 1, 2, 2, 2 };   // the baked texture each region shows
+    // weight presets for a part, in plain words: role, bone ("": a guess; "<side>" ends: the part's side), stiffness
+    struct RigPreset { const char* id; const char* name; S32 role; const char* bone; F32 stiff; const char* tip; };
+    const RigPreset RIG_PRESETS[] = {
+        { "clothes", "Clothes", 1, "", 0.5f, "Follows the skin under it" },
+        { "shoes", "Shoes", 1, "", 0.5f, "Follows the feet" },
+        { "hair", "Hair", 2, "mHead", 0.6f, "Soft, kept near the head" },
+        { "skirt", "Skirt", 2, "mPelvis", 0.3f, "Soft, follows the legs a little" },
+        { "cape", "Cape", 2, "mChest", 0.4f, "Soft, hangs from the chest" },
+        { "tail", "Tail", 2, "mTail1", 0.2f, "Soft along the tail bones (the Tail set), else the hips" },
+        { "eyes", "Eyes", 3, "", 0.5f, "Each eye on its own eye bone" },
+        { "teeth", "Teeth", 3, "mFaceJaw", 0.5f, "On the jaw (the Face set), else the head" },
+        { "hat", "Hat, glasses", 3, "mHead", 0.5f, "All of it on the head" },
+        { "earrings", "Earrings", 3, "mHead", 0.5f, "On the head" },
+        { "necklace", "Necklace", 3, "mChest", 0.5f, "On the chest" },
+        { "belt", "Belt", 3, "mPelvis", 0.5f, "On the hips" },
+        { "bracelet", "Bracelet", 3, "mWrist<side>", 0.5f, "On the wrist of its side" },
+        { "ring", "Ring", 3, "mHandRing1<side>", 0.5f, "On the ring finger of its side (Bento hands), else the wrist" },
+        { "prop", "Held prop", 4, "mWristRight", 0.5f, "Not rigged: worn in the right hand" } };
     enum { ROLE_BODY = 0, ROLE_SKIN, ROLE_SOFT, ROLE_RIGID, ROLE_STATIC, ROLE_OWN, ROLE_COUNT };
     const char* ROLE_IDS[ROLE_COUNT] = { "body", "skin", "soft", "rigid", "static", "own" };
     const char* ROLE_NAMES[ROLE_COUNT] = { "Body", "Follows the skin", "Soft (hair, cloth)", "Rigid (one bone)", "Not rigged (attached)", "Own weights" };
@@ -293,6 +334,12 @@ namespace
         std::vector<S32> bpPiece;
         S32 strokePiece = -1;                  // the piece the stroke started on (-1: any)
         bool simple = true;                    // Simple: the steps' own tools; All tools: conversions, options, exports
+        bool mirrorPaint = false;              // the brush paints the other side too (the mirror bone, the mirror point)
+        U32 mmObj = 0, mmVer = 0;              // each point's mirror point (-1: none), for that brush
+        std::vector<S32> mm;
+        F32 blend = 1.f;                       // weights copied from a devkit: their share (1 replaces, 0.5 mixes two devkits)
+        LLUUID defLocal;                       // the deformer playing on this screen only
+        std::vector<std::string> scripts;      // the last export's scripts (Bake on Mesh, alpha cuts, Animesh)
     };
     RigUI sRg;
 
@@ -1818,6 +1865,8 @@ namespace
     std::vector<Obj*> rigMembers(Obj& body);
     std::vector<Obj*> rigPartsOf(const Obj& body);
     std::string rigDominantBone(const MR::Skin& s);
+    std::vector<S32> rigSlFaces(const Obj& o);
+    Obj* rigFind(U32 id);
     std::vector<std::string> rigAnimList();
     void setWorkspace(S32 ws);
 
@@ -6980,7 +7029,31 @@ namespace
                                 if (row.size() == 2) { buttons(row); row.clear(); }
                             }
                             buttons(row);
+                            // what it is, in plain words: the role and bone that kind of part takes
+                            if (visible(y, y - 14)) text("What it is (its weights follow):", L, y - 11, C_DIM);
+                            y -= 15;
+                            std::vector<Btn> pr;
+                            for (const auto& p : RIG_PRESETS)
+                            {
+                                pr.push_back(Btn(p.name, p.tip, true, rc(LLSD().with("op", "preset").with("id", p.id))));
+                                if (pr.size() == 3) { buttons(pr); pr.clear(); }
+                            }
+                            buttons(pr);
                             if (rg->role == ROLE_SOFT) num1("Stiffness", "rg_st", rg->stiff, 0.05f, 0.f, 1.f, false, set("stiff"));
+                            // a weight proxy: its weights from another part (a jacket over a shirt) instead of the body
+                            if (!sRg.simple && (rg->role == ROLE_SKIN || rg->role == ROLE_SOFT))
+                            {
+                                const Obj* px = rigFind(rg->proxy);
+                                std::vector<Btn> pv;
+                                pv.push_back(Btn(std::string(!px ? "> " : "") + "From the body", "Its weights from the body's surface under it", px != nullptr, rc(LLSD().with("proxy", ""))));
+                                for (const Obj* p : rigPartsOf(*bo))
+                                {
+                                    if (p == o || !p->rig || p->rig->stage < 2 || p->rig->role == ROLE_STATIC || p->rig->proxy == o->id) continue;
+                                    pv.push_back(Btn(std::string(px == p ? "> " : "") + "From " + p->name, "Its weights from " + p->name + " (a weight proxy: a jacket over a shirt, a sleeve over a glove)", px != p, rc(LLSD().with("proxy", p->name))));
+                                    if (pv.size() == 2) { buttons(pv); pv.clear(); }
+                                }
+                                buttons(pv);
+                            }
                             if (rg->role == ROLE_RIGID || rg->role == ROLE_STATIC || rg->role == ROLE_SOFT)
                                 label(rg->role == ROLE_SOFT ? "Anchor bone" : "Bone", rg->partBone.empty() ? std::string("a guess (click a joint ball, then Use this bone)") : rg->partBone, C_TXT);
                             if (rg->role == ROLE_STATIC) label("Worn on", rg->attach.empty() ? std::string("(after binding)") : rg->attach, C_TXT);
@@ -7014,12 +7087,51 @@ namespace
                         num1("Brush size (pixels)", "rg_r", sRg.rPx, 1.f, 4.f, 400.f, true, set("radius"));
                         num1("Brush strength", "rg_s", sRg.strength, 0.02f, 0.01f, 1.f, false, set("strength"));
                         toggle("Show weights (W)", sRg.showWeights, "The selected bone's weights as colours: blue none, red all", rc(LLSD().with("showWeights", !sRg.showWeights)));
+                        toggle("Mirror brush (X)", sRg.mirrorPaint, "The brush paints the other side too: the mirror bone on the mirror point", rc(LLSD().with("mirrorPaint", !sRg.mirrorPaint)));
                         buttons({ Btn("Smooth all", "Smooth every weight a little", true, rc(LLSD().with("op", "smooth"))), Btn("Fill gaps", "Points without weights take their neighbours'", true, rc(LLSD().with("op", "fill"))),
                                   Btn("Mirror L>R", "The left side's weights copied to the right", true, rc(LLSD().with("op", "mirror"))) });
                         if (!sRg.simple) buttons({ Btn("Prune", "Drop weights under 5 percent", true, rc(LLSD().with("op", "prune"))), Btn("Limit 4", "At most 4 bones a point (Second Life's rule)", true, rc(LLSD().with("op", "limit"))) });
                         const bool stat = rg->role == ROLE_STATIC;
                         buttons({ Btn("From my body", stat ? "Not rigged (its role): give it another role first" : "Your worn body's weights onto this mesh (only the weights)", !stat, rc(LLSD().with("op", "copy_body"))),
                                   Btn("From a devkit...", stat ? "Not rigged (its role): give it another role first" : "A rigged .dae (a body devkit): its weights onto this mesh", !stat, rc(LLSD().with("op", "copy_devkit"))) });
+                        if (!sRg.simple) num1("Devkit share (1 replaces, 0.5 mixes)", "rg_bl", sRg.blend, 0.05f, 0.05f, 1.f, false, set("blend"));
+                    }
+                    if (rg->stage >= 2 && section("rig_more", "Skin, alpha, sizes", "paint"))
+                    {
+                        const Obj* bo = rigBodyOf(o);
+                        const bool stat = rg->role == ROLE_STATIC;
+                        // Bake on Mesh: each used face slot; a click goes to the next baked texture
+                        if (visible(y, y - 28)) text("Bake on Mesh: a face shows the avatar's baked skin (a click: the next texture). Export writes the script that sets it in world.", L, y - 12, C_DIM, LLFontGL::LEFT, CW);
+                        y -= 30;
+                        const std::vector<S32> ix = rigSlFaces(*o);
+                        std::vector<Btn> fr;
+                        for (S32 k = 0; k < MM::MAX_MATERIALS; ++k)
+                        {
+                            if (ix[(size_t)k] < 0) continue;
+                            const S32 b = rg->bom[k];
+                            const S32 nx = b + 1 >= BOM_COUNT ? -1 : b + 1;
+                            const std::string cut = (size_t)k < rg->cuts.size() && !rg->cuts[(size_t)k].empty() ? " " + rg->cuts[(size_t)k] : std::string();
+                            fr.push_back(Btn("Face " + std::to_string(k + 1) + cut + ": " + (b >= 0 ? BOM_NAMES[b] : "own"), std::string("Next: ") + (nx >= 0 ? BOM_NAMES[nx] : "its own material"), !stat,
+                                             rc(LLSD().with("op", "bom").with("slot", k).with("channel", nx >= 0 ? BOM_IDS[nx] : "none"))));
+                            if (fr.size() == 2) { buttons(fr); fr.clear(); }
+                        }
+                        buttons(fr);
+                        buttons({ Btn("Bake on Mesh by region", "The body: head, upper and lower body by its weights; eyes on Eyes", true, rc(LLSD().with("op", "bom").with("auto", true))),
+                                  Btn("Alpha cuts", stat ? "Not rigged (its role)" : "Its faces by region (head, torso, hips, arms, hands, thighs, calves, feet): the script hides what clothes cover", !stat, rc(LLSD().with("op", "alpha_cuts"))) });
+                        // sizes for clothes
+                        const bool garment = rg->owner || rigPartsOf(*o).empty();
+                        buttons({ Btn("Sizes XXS to XL", stat ? "Not rigged (its role)" : (!garment ? "Sizes are for clothes: select a part" : "A copy per size, pushed out or in along its normals (4 mm a size), the rig kept"), garment && !stat,
+                                      rc(LLSD().with("op", "sizes"))) });
+                        // a deformer: the character's proportions as an animation
+                        if (bo->rig->keepProportions)
+                        {
+                            const S32 cost = LLAgentBenefitsMgr::current().getAnimationUploadCost();
+                            if (visible(y, y - 28)) text("Deformer: an animation that gives any avatar this character's proportions (worn with the mesh, played in a loop).", L, y - 12, C_DIM, LLFontGL::LEFT, CW);
+                            y -= 30;
+                            buttons({ Btn(sRg.defLocal.notNull() ? "Stop" : "Try it", "On your avatar, on this screen only", true, rc(LLSD().with("op", "deformer").with("do", sRg.defLocal.notNull() ? "stop" : "play"))),
+                                      Btn("Save .anim", "In the export folder, to upload yourself", true, rc(LLSD().with("op", "deformer").with("do", "save"))),
+                                      Btn(llformat("Upload (L$%d)", cost), llformat("Upload it as an animation: L$%d", cost), true, rc(LLSD().with("op", "deformer").with("do", "upload"))) });
+                        }
                     }
                     if (rg->stage >= 2 && section("rig_test", "Test on your avatar", "eye"))
                     {
@@ -9655,7 +9767,7 @@ namespace
         d["absGrid"] = sL.absGrid; d["xray"] = sL.xray; d["wireAll"] = sL.wire; d["floor"] = sL.floor; d["mirrorX"] = sL.mirrorX;
         d["uvScale"] = sL.uvScale; d["lodDiv"] = sL.lodDiv; d["project"] = sL.project;
         d["matView"] = sL.matView;
-        d["rigSimple"] = sRg.simple; d["rigUp"] = sRgUpMode;
+        d["rigSimple"] = sRg.simple; d["rigUp"] = sRgUpMode; d["rigMirror"] = sRg.mirrorPaint; d["rigBlend"] = sRg.blend;
         d["uvBg"] = sL.uvBg; d["uvImg"] = sL.uvImg; d["uvBgA"] = sL.uvBgA;
         d["ws"] = sWS;
         // the sculpt brush as left
@@ -9756,6 +9868,8 @@ namespace
         for (const LLSD& fv : llsd::inArray(d["favs"])) sFavs.insert(fv.asString());
         if (d.has("lodDiv")) sL.lodDiv = llclamp((F32)d["lodDiv"].asReal(), 1.5f, 10.f);
         if (d.has("rigSimple")) sRg.simple = d["rigSimple"].asBoolean();
+        if (d.has("rigMirror")) sRg.mirrorPaint = d["rigMirror"].asBoolean();
+        if (d.has("rigBlend")) sRg.blend = llclamp((F32)d["rigBlend"].asReal(), 0.05f, 1.f);
         if (d.has("rigUp")) sRgUpMode = llclamp((S32)d["rigUp"].asInteger(), 0, (S32)UP_COUNT - 1);
         if (d.has("project") && !d["project"].asString().empty()) sL.project = d["project"].asString();
     }
@@ -18954,7 +19068,7 @@ namespace
         if (b.empty() || sk.find(b) < 0) b = "mHead";
         return b;
     }
-    bool rigIsEyes(const Obj& o, const RigObj& r) { return r.partBone.empty() && rigNameHas(o.name, { "eye" }) && !rigNameHas(o.name, { "lash", "brow" }); }
+    bool rigIsEyes(const Obj& o, const RigObj& r) { return r.partBone == "eyes" || (r.partBone.empty() && rigNameHas(o.name, { "eye" }) && !rigNameHas(o.name, { "lash", "brow" })); }
     // the attachment point a part worn apart goes on, from its bone
     std::string rigAttachFor(const std::string& bone)
     {
@@ -19264,12 +19378,48 @@ namespace
 
     // a dab of the weight brush around an agent point: only the points facing you, on the piece the
     // stroke started on (a ball through the body would also paint the back, the inner arm, the skirt)
+    // each point's mirror across the character's middle (rig space, within 1 cm; -1: none)
+    const std::vector<S32>& rigMirrorMap(const Obj& o, const RigObj& r)
+    {
+        if (sRg.mmObj == o.id && sRg.mmVer == o.ver && sRg.mm.size() == o.mesh.p.size()) return sRg.mm;
+        sRg.mmObj = o.id;
+        sRg.mmVer = o.ver;
+        const std::vector<V3> P = rigPoints(o, r);
+        const F32 cell = 0.01f;
+        auto key = [&](S32 x, S32 y, S32 z) { return ((U64)(U32)(x + 1048576) << 42) ^ ((U64)(U32)(y + 1048576) << 21) ^ (U64)(U32)(z + 1048576); };
+        std::unordered_map<U64, std::vector<S32>> grid;
+        for (size_t i = 0; i < P.size(); ++i) grid[key((S32)floorf(P[i].x / cell), (S32)floorf(P[i].y / cell), (S32)floorf(P[i].z / cell))].push_back((S32)i);
+        sRg.mm.assign(P.size(), -1);
+        for (size_t i = 0; i < P.size(); ++i)
+        {
+            const V3 q(P[i].x, -P[i].y, P[i].z);
+            const S32 cx = (S32)floorf(q.x / cell), cy = (S32)floorf(q.y / cell), cz = (S32)floorf(q.z / cell);
+            F32 best = cell * cell;
+            for (S32 dx = -1; dx <= 1; ++dx) for (S32 dy = -1; dy <= 1; ++dy) for (S32 dz = -1; dz <= 1; ++dz)
+            {
+                auto it = grid.find(key(cx + dx, cy + dy, cz + dz));
+                if (it == grid.end()) continue;
+                for (S32 k : it->second)
+                {
+                    const V3 d = P[(size_t)k] - q;
+                    const F32 d2 = d.x * d.x + d.y * d.y + d.z * d.z;
+                    if (d2 < best) { best = d2; sRg.mm[i] = k; }
+                }
+            }
+        }
+        return sRg.mm;
+    }
+
     void rigDab(Obj& o, RigObj& r, const LLVector3& at, F32 radius)
     {
         if (sRg.bone.empty() || r.stage < 2) return;
         rigBrushPieces(o);
         const LLVector3 eye = LLViewerCamera::getInstance()->getOrigin();
         const S32 j = MR::jointIndex(r.skin, sRg.bone, MR::translate(V3()));
+        // the mirror brush: the other side's bone takes the same weight on the mirror point
+        const std::string mb = MR::mirrorName(sRg.bone);
+        const S32 jm = sRg.mirrorPaint && rigSkel().find(mb) >= 0 ? MR::jointIndex(r.skin, mb, MR::translate(V3())) : -1;
+        const std::vector<S32>* mm = jm >= 0 ? &rigMirrorMap(o, r) : nullptr;
         MR::setBinds(r.skin, rigSkel(), r.joints);
         if (sRg.tool == RT_SMOOTH && (sRg.nbObj != o.id || sRg.nbVer != o.ver || sRg.nb.size() != o.mesh.p.size()))
         {
@@ -19311,7 +19461,9 @@ namespace
                 if (!n) continue;
                 target = acc / (F32)n;
             }
-            MR::setWeight(r.skin, v, j, cur + (target - cur) * f);
+            const F32 nw = cur + (target - cur) * f;
+            MR::setWeight(r.skin, v, j, nw);
+            if (mm && v < mm->size() && (*mm)[v] >= 0 && (size_t)(*mm)[v] != v) MR::setWeight(r.skin, (size_t)(*mm)[v], jm, nw);
         }
         rigWeightsDirty();
     }
@@ -20006,6 +20158,7 @@ namespace
         for (S32 t = 0; t < RT_COUNT; ++t)
             if (key == (KEY)RT_KEYS[t][0] && !(mask & MASK_SHIFT)) { MGPhoneMeshLab::runCommand("mlab_rig", LLSD().with("tool", t)); return true; }
         if (key == 'W') { MGPhoneMeshLab::runCommand("mlab_rig", LLSD().with("showWeights", !sRg.showWeights)); return true; }
+        if (key == 'X' && !sh) { MGPhoneMeshLab::runCommand("mlab_rig", LLSD().with("mirrorPaint", !sRg.mirrorPaint)); return true; }
         if (key == 'P') { MGPhoneMeshLab::runCommand("mlab_rig", LLSD().with("posing", !sRg.posing)); return true; }
         if (key == 'A' && !(mask & MASK_SHIFT)) { MGPhoneMeshLab::runCommand("mlab_rig", LLSD().with("showAll", !sRg.showAll)); return true; }
         if (key == 'C' && !(mask & MASK_SHIFT)) { MGPhoneMeshLab::runCommand("mlab_rig", LLSD().with("gizChildren", !sRg.gizChildren)); return true; }
@@ -20359,6 +20512,16 @@ namespace
 
     // the whole character's check: each object's own (named), and what holds them together
     S32 sRgUpModeFwd();
+    void rigWriteFaceScript(const std::string& unit, const std::vector<const Obj*>& mem);
+    void rigWriteAnimeshScript(const Obj& body);
+    S32 rigArc(Obj& body);
+    // a number with thousands separators (12,340)
+    std::string rigThousands(S64 n)
+    {
+        std::string d = std::to_string(n < 0 ? -n : n), o;
+        for (size_t i = 0; i < d.size(); ++i) { if (i && (d.size() - i) % 3 == 0) o += ','; o += d[i]; }
+        return (n < 0 ? "-" : "") + o;
+    }
     std::vector<MR::Issue> rigCharIssues(Obj& body)
     {
         std::vector<MR::Issue> out;
@@ -20389,6 +20552,11 @@ namespace
         if (many && body.rig && body.rig->animesh && sRgUpModeFwd() != 0)
             add("animesh_linkset", 1, "An Animesh is one linkset: its parts go up together.", "Upload: All together");
         if (many && rigged > 1 && sRgUpModeFwd() == 0) add("one_linkset", 0, std::to_string(rigged) + " rigged objects go up as one linkset (one upload).", "");
+        if (rigged)
+        {
+            const S32 arc = rigArc(body);
+            if (arc > 0) add("arc", arc > 300000 ? 1 : 0, "Avatar complexity about " + rigThousands(arc) + " when worn (before textures): lower is seen by more people.", arc > 300000 ? "Optimize: fewer triangles and lighter LODs" : "");
+        }
         return out;
     }
 
@@ -20400,6 +20568,7 @@ namespace
     bool rigCharacterFiles(Obj& body, S32 mode, std::vector<RigUp>& out, std::string& err)
     {
         out.clear();
+        sRg.scripts.clear();
         std::vector<const Obj*> rigged, statics;
         for (const Obj* m : rigMembers(body))
         {
@@ -20435,6 +20604,7 @@ namespace
             u.hint = how;
             if (!rigWriteUpload(g.second, u.path, err, u.extra)) { err = "The rigged file for " + g.first + " could not be written (" + err + ")."; return false; }
             out.push_back(u);
+            rigWriteFaceScript(g.first, g.second);
         }
         for (const Obj* m : statics)
         {
@@ -20448,7 +20618,9 @@ namespace
                      " and move it into place on the worn character.";
             if (!rigWriteStatic(*m, u.path, u.extra)) { err = "The file for " + m->name + " could not be written."; return false; }
             out.push_back(u);
+            rigWriteFaceScript(m->name, std::vector<const Obj*>(1, m));
         }
+        if (body.rig && body.rig->animesh) rigWriteAnimeshScript(body);
         return true;
     }
     // the next file of the queue into the uploader
@@ -20478,17 +20650,590 @@ namespace
         // a lone object (no parts) is its own character: one file
         const S32 mode = rigPartsOf(*body).empty() ? UP_TOGETHER : sRgUpMode;
         if (!rigCharacterFiles(*body, mode, q, err)) { sL.hint = err; changed(); return; }
+        std::string scripts;
+        for (const auto& n : sRg.scripts) scripts += (scripts.empty() ? "" : ", ") + n;
         if (!upload)
         {
             std::string names;
             for (const auto& u : q) names += (names.empty() ? "" : ", ") + gDirUtilp->getBaseFileName(u.path, false);
-            sL.hint = "Saved in " + subDir("export") + ": " + names + " (with their LOD / physics files, when Optimize makes them).";
+            sL.hint = "Saved in " + subDir("export") + ": " + names + " (with their LOD / physics files, when Optimize makes them)." +
+                      (scripts.empty() ? std::string() : " Scripts for in world: " + scripts + ".");
             changed();
             return;
         }
         sRgUpQ = q;
         sRgUpAt = 0;
         rigUploadNext();
+        if (!scripts.empty()) { sL.hint += " Scripts for in world, in " + subDir("export") + ": " + scripts + "."; changed(); }
+    }
+
+    // ---- what creators ask for around the rig: alpha cuts, Bake on Mesh, the in-world scripts, a deformer,
+    // sizes, weight presets, the avatar complexity
+    // the alpha cut region a bone's points belong to (its first listed ancestor; -1: none)
+    S32 rigCutOfBone(const std::string& bone)
+    {
+        static const std::map<std::string, S32> C = {
+            { "mHead", 0 }, { "mNeck", 0 }, { "mChest", 1 }, { "mTorso", 1 }, { "mCollarLeft", 1 }, { "mCollarRight", 1 }, { "mPelvis", 2 },
+            { "mShoulderLeft", 3 }, { "mShoulderRight", 3 }, { "mElbowLeft", 3 }, { "mElbowRight", 3 }, { "mWristLeft", 4 }, { "mWristRight", 4 },
+            { "mHipLeft", 5 }, { "mHipRight", 5 }, { "mKneeLeft", 6 }, { "mKneeRight", 6 }, { "mAnkleLeft", 7 }, { "mAnkleRight", 7 } };
+        const MR::Skeleton& sk = rigSkel();
+        for (S32 k = sk.find(bone); k >= 0; k = sk.bones[(size_t)k].parent)
+        {
+            auto it = C.find(sk.bones[(size_t)k].name);
+            if (it != C.end()) return it->second;
+        }
+        return -1;
+    }
+    // each face's region, from the weights of its corners (-1: no weight)
+    std::vector<S32> rigFaceCuts(const Obj& o)
+    {
+        std::vector<S32> out(o.mesh.f.size(), -1);
+        if (!o.rig || o.rig->stage < 2) return out;
+        const MR::Skin& s = o.rig->skin;
+        std::vector<S32> jc(s.joints.size(), -1);
+        for (size_t j = 0; j < s.joints.size(); ++j) jc[j] = rigCutOfBone(s.joints[j]);
+        for (size_t fi = 0; fi < o.mesh.f.size(); ++fi)
+        {
+            F64 acc[CUT_COUNT] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+            for (int v : o.mesh.f[fi].v)
+            {
+                if (v < 0 || (size_t)v >= s.weights.size()) continue;
+                for (const auto& jw : s.weights[(size_t)v])
+                    if (jw.first >= 0 && (size_t)jw.first < jc.size() && jc[(size_t)jw.first] >= 0) acc[jc[(size_t)jw.first]] += jw.second;
+            }
+            F64 bw = 0.0;
+            for (S32 c = 0; c < CUT_COUNT; ++c) if (acc[c] > bw) { bw = acc[c]; out[fi] = c; }
+        }
+        return out;
+    }
+    // the face slots its faces use, as Second Life numbers them (the used slots in order; -1: unused)
+    std::vector<S32> rigSlFaces(const Obj& o)
+    {
+        std::vector<S32> ix(MM::MAX_MATERIALS, -1);
+        bool used[MM::MAX_MATERIALS] = { false, false, false, false, false, false, false, false };
+        for (const auto& f : o.mesh.f) if (!f.v.empty()) used[llclamp(f.mat, 0, MM::MAX_MATERIALS - 1)] = true;
+        S32 n = 0;
+        for (S32 k = 0; k < MM::MAX_MATERIALS; ++k) if (used[k]) ix[(size_t)k] = n++;
+        return ix;
+    }
+
+    // alpha cuts: the body's faces in regions (head, torso, hips, arms, hands, thighs, calves, feet), one face
+    // slot each, so a HUD or the body script hides what clothes cover. Each slot keeps the material most of
+    // its faces had.
+    LLSD rigAlphaCuts(Obj& o)
+    {
+        if (!o.rig || o.rig->stage < 2) return fail("bind first: the regions come from the weights");
+        if (o.rig->role == ROLE_STATIC) return fail(o.name + " is not rigged (its role)");
+        const std::vector<S32> fc = rigFaceCuts(o);
+        S32 slotOf[CUT_COUNT];
+        bool present[CUT_COUNT] = { false, false, false, false, false, false, false, false };
+        for (S32 c : fc) if (c >= 0) present[c] = true;
+        S32 n = 0;
+        for (S32 c = 0; c < CUT_COUNT; ++c) slotOf[c] = present[c] ? n++ : -1;
+        if (n < 2) return fail("its faces are all in one region: nothing to cut");
+        pushUndo();
+        S32 votes[MM::MAX_MATERIALS][MM::MAX_MATERIALS] = {};
+        for (size_t fi = 0; fi < fc.size(); ++fi) if (fc[fi] >= 0) ++votes[slotOf[fc[fi]]][llclamp(o.mesh.f[fi].mat, 0, MM::MAX_MATERIALS - 1)];
+        F32 oc[MM::MAX_MATERIALS][3];
+        memcpy(oc, o.col, sizeof(oc));
+        std::map<std::string, std::string> om[MM::MAX_MATERIALS];
+        for (S32 k = 0; k < MM::MAX_MATERIALS; ++k) om[k] = o.mat[k];
+        RigObj* r = rigEdit(o);
+        S8 ob[MM::MAX_MATERIALS];
+        memcpy(ob, r->bom, sizeof(ob));
+        const bool wasBom = r->anyBom();
+        for (S32 k = 0; k < MM::MAX_MATERIALS; ++k)
+        {
+            if (k >= n) { r->bom[k] = -1; continue; }
+            S32 from = 0;
+            for (S32 m = 1; m < MM::MAX_MATERIALS; ++m) if (votes[k][m] > votes[k][from]) from = m;
+            memcpy(o.col[k], oc[from], sizeof(o.col[k]));
+            o.mat[k] = om[from];
+            r->bom[k] = ob[from];
+        }
+        for (size_t fi = 0; fi < fc.size(); ++fi) o.mesh.f[fi].mat = fc[fi] >= 0 ? slotOf[fc[fi]] : 0;
+        r->cuts.assign((size_t)n, std::string());
+        for (S32 c = 0; c < CUT_COUNT; ++c)
+            if (slotOf[c] >= 0)
+            {
+                r->cuts[(size_t)slotOf[c]] = CUT_NAMES[c];
+                if (wasBom) r->bom[slotOf[c]] = (S8)CUT_BOM[c];
+            }
+        touch(o);
+        r->topo = topoSig(o.mesh);
+        r->bindTris = MR::triangles(o.mesh);
+        r->ver = o.ver;
+        std::string list;
+        for (size_t k = 0; k < r->cuts.size(); ++k) list += (k ? ", " : "") + r->cuts[k] + " " + std::to_string(k);
+        sL.hint = "Alpha cuts: " + list + " (region, face). Export writes the script that hides them (chat \"hide Feet\" on channel 5).";
+        return LLSD().with("ok", true);
+    }
+
+    // Bake on Mesh for the whole character: the body's faces by region (head / upper / lower), eyes on Eyes
+    size_t rigBomAuto(Obj& body)
+    {
+        size_t n = 0;
+        for (Obj* m : rigMembers(body))
+        {
+            if (!m->rig || m->rig->stage < 2 || m->rig->role == ROLE_STATIC) continue;
+            const std::vector<S32> ix = rigSlFaces(*m);
+            S8 want[MM::MAX_MATERIALS] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+            if (m == &body)
+            {
+                if (!m->rig->cuts.empty())
+                {
+                    for (size_t k = 0; k < m->rig->cuts.size() && k < (size_t)MM::MAX_MATERIALS; ++k)
+                        for (S32 c = 0; c < CUT_COUNT; ++c) if (m->rig->cuts[k] == CUT_NAMES[c]) want[k] = (S8)CUT_BOM[c];
+                }
+                else
+                {
+                    // each slot: the region most of its faces are in
+                    const std::vector<S32> fc = rigFaceCuts(*m);
+                    S32 votes[MM::MAX_MATERIALS][CUT_COUNT] = {};
+                    for (size_t fi = 0; fi < fc.size(); ++fi) if (fc[fi] >= 0) ++votes[llclamp(m->mesh.f[fi].mat, 0, MM::MAX_MATERIALS - 1)][fc[fi]];
+                    for (S32 k = 0; k < MM::MAX_MATERIALS; ++k)
+                    {
+                        S32 best = -1, bv = 0;
+                        for (S32 c = 0; c < CUT_COUNT; ++c) if (votes[k][c] > bv) { bv = votes[k][c]; best = c; }
+                        if (best >= 0) want[k] = (S8)CUT_BOM[best];
+                    }
+                }
+            }
+            else if (m->rig->role == ROLE_RIGID && (rigIsEyes(*m, *m->rig) || rigDominantBone(m->rig->skin).compare(0, 4, "mEye") == 0))
+            {
+                for (S32 k = 0; k < MM::MAX_MATERIALS; ++k) if (ix[(size_t)k] >= 0) want[k] = 3;
+            }
+            else continue;
+            if (memcmp(want, m->rig->bom, sizeof(want)) == 0) continue;
+            RigObj* r = rigEdit(*m);
+            memcpy(r->bom, want, sizeof(want));
+            ++n;
+        }
+        return n;
+    }
+
+    // ---- the scripts the character needs in world, written next to its files
+    std::string lslQ(const std::string& s)
+    {
+        std::string o = "\"";
+        for (char c : s) { if (c == '"' || c == '\\') o += '\\'; o += c; }
+        return o + "\"";
+    }
+    bool rigWriteText(const std::string& path, const std::string& text)
+    {
+        llofstream f(path, std::ios::binary);
+        if (!f.is_open()) return false;
+        f << text;
+        return f.good();
+    }
+    // Bake on Mesh faces and alpha cuts for one uploaded object (its links by name when it has several)
+    void rigWriteFaceScript(const std::string& unit, const std::vector<const Obj*>& mem)
+    {
+        std::string bom, cuts;
+        for (const Obj* m : mem)
+        {
+            if (!m->rig) continue;
+            const std::vector<S32> ix = rigSlFaces(*m);
+            const std::string link = mem.size() > 1 ? lslQ(m->name) : std::string("\"\"");
+            for (S32 k = 0; k < MM::MAX_MATERIALS; ++k)
+            {
+                if (ix[(size_t)k] < 0) continue;
+                const S8 b = m->rig->bom[k];
+                if (b >= 0 && b < BOM_COUNT) bom += std::string(bom.empty() ? "    " : ",\n    ") + link + ", " + std::to_string(ix[(size_t)k]) + ", " + BOM_LSL[b];
+                if ((size_t)k < m->rig->cuts.size() && !m->rig->cuts[(size_t)k].empty())
+                    cuts += std::string(cuts.empty() ? "    " : ",\n    ") + link + ", " + std::to_string(ix[(size_t)k]) + ", " + lslQ(m->rig->cuts[(size_t)k]);
+            }
+        }
+        if (bom.empty() && cuts.empty()) return;
+        std::string name = cleanName(unit);
+        if (name.empty()) name = "character";
+        const std::string path = gDirUtilp->add(subDir("export"), name + "_faces.lsl");
+        std::string s =
+            "// " + unit + ": Bake on Mesh faces and alpha cuts (MasterGate Viewer, Mesh Lab).\n"
+            "// Put it in the object once it is worn or rezzed. Chat on channel 5:\n"
+            "//   hide Feet / show Feet / hide all / show all\n"
+            "integer CHANNEL = 5;\n"
+            "// link name (\"\": this object), face, baked texture\n"
+            "list BOM = [\n" + bom + (bom.empty() ? "" : "\n") + "];\n"
+            "// link name, face, region\n"
+            "list CUTS = [\n" + cuts + (cuts.empty() ? "" : "\n") + "];\n\n"
+            "integer linkOf(string name)\n"
+            "{\n"
+            "    if (name == \"\") return LINK_THIS;\n"
+            "    integer n = llGetNumberOfPrims();\n"
+            "    integer i;\n"
+            "    for (i = 1; i <= n; ++i) if (llGetLinkName(i) == name) return i;\n"
+            "    llOwnerSay(\"No link named \" + name + \": rename it back, or edit the lists.\");\n"
+            "    return -100;\n"
+            "}\n"
+            "bake()\n"
+            "{\n"
+            "    integer i;\n"
+            "    for (i = 0; i < llGetListLength(BOM); i += 3)\n"
+            "    {\n"
+            "        integer l = linkOf(llList2String(BOM, i));\n"
+            "        if (l != -100) llSetLinkPrimitiveParamsFast(l, [PRIM_TEXTURE, llList2Integer(BOM, i + 1), llList2Key(BOM, i + 2), <1.0, 1.0, 0.0>, ZERO_VECTOR, 0.0]);\n"
+            "    }\n"
+            "}\n"
+            "show(string region, float alpha)\n"
+            "{\n"
+            "    integer i;\n"
+            "    for (i = 0; i < llGetListLength(CUTS); i += 3)\n"
+            "        if (region == \"all\" || llToLower(llList2String(CUTS, i + 2)) == region)\n"
+            "        {\n"
+            "            integer l = linkOf(llList2String(CUTS, i));\n"
+            "            if (l != -100) llSetLinkAlpha(l, alpha, llList2Integer(CUTS, i + 1));\n"
+            "        }\n"
+            "}\n"
+            "default\n"
+            "{\n"
+            "    state_entry() { bake(); llListen(CHANNEL, \"\", llGetOwner(), \"\"); }\n"
+            "    on_rez(integer p) { llResetScript(); }\n"
+            "    changed(integer c) { if (c & CHANGED_OWNER) llResetScript(); }\n"
+            "    listen(integer ch, string who, key id, string msg)\n"
+            "    {\n"
+            "        list w = llParseString2List(llToLower(llStringTrim(msg, STRING_TRIM)), [\" \"], []);\n"
+            "        string region = llDumpList2String(llDeleteSubList(w, 0, 0), \" \");\n"
+            "        if (llList2String(w, 0) == \"hide\") show(region, 0.0);\n"
+            "        else if (llList2String(w, 0) == \"show\") show(region, 1.0);\n"
+            "    }\n"
+            "}\n";
+        if (rigWriteText(path, s)) sRg.scripts.push_back(gDirUtilp->getBaseFileName(path, false));
+    }
+    // an Animesh starter: its animations in turn (touch: the next one)
+    void rigWriteAnimeshScript(const Obj& body)
+    {
+        std::string name = cleanName(body.name);
+        if (name.empty()) name = "animesh";
+        const std::string path = gDirUtilp->add(subDir("export"), name + "_animesh.lsl");
+        const std::string s =
+            "// " + body.name + ": Animesh starter (MasterGate Viewer, Mesh Lab).\n"
+            "// Rez the object, tick Animated Mesh in Build > Features, put this script and its\n"
+            "// animations in its Contents. It plays the first one in a loop; touch: the next.\n"
+            "integer gAt;\n"
+            "stopAll()\n"
+            "{\n"
+            "    list a = llGetObjectAnimationNames();\n"
+            "    integer i;\n"
+            "    for (i = 0; i < llGetListLength(a); ++i) llStopObjectAnimation(llList2String(a, i));\n"
+            "}\n"
+            "play(integer i)\n"
+            "{\n"
+            "    integer n = llGetInventoryNumber(INVENTORY_ANIMATION);\n"
+            "    stopAll();\n"
+            "    if (n == 0) { llOwnerSay(\"Put an animation in my Contents.\"); return; }\n"
+            "    gAt = i % n;\n"
+            "    llStartObjectAnimation(llGetInventoryName(INVENTORY_ANIMATION, gAt));\n"
+            "}\n"
+            "default\n"
+            "{\n"
+            "    state_entry() { play(0); }\n"
+            "    on_rez(integer p) { llResetScript(); }\n"
+            "    touch_start(integer n) { if (llDetectedKey(0) == llGetOwner()) play(gAt + 1); }\n"
+            "    changed(integer c) { if (c & CHANGED_INVENTORY) play(0); }\n"
+            "}\n";
+        if (rigWriteText(path, s)) sRg.scripts.push_back(gDirUtilp->getBaseFileName(path, false));
+    }
+
+    // ---- a deformer: an animation that moves the avatar's joints to the character's (its own proportions on
+    // any avatar, without joint positions in the mesh; worn with the mesh, played in a loop)
+    bool rigDeformerBytes(const Obj& body, std::vector<U8>& out, S32& count, std::string& err)
+    {
+        const RigObj& r = *body.rig;
+        if (r.stage < 1) { err = "fit the skeleton first"; return false; }
+        if (!r.keepProportions) { err = "it has Second Life's shape: no deformer is needed"; return false; }
+        const MR::Skeleton& sk = rigSkel();
+        std::vector<V3> J(sk.bones.size());
+        std::vector<char> have(sk.bones.size(), 0);
+        std::function<V3(S32)> at = [&](S32 i) -> V3
+        {
+            if (have[(size_t)i]) return J[(size_t)i];
+            const MR::Bone& B = sk.bones[(size_t)i];
+            auto it = r.joints.find(B.name);
+            J[(size_t)i] = it != r.joints.end() ? it->second : (B.parent >= 0 ? at(B.parent) + B.local : B.world);
+            have[(size_t)i] = 1;
+            return J[(size_t)i];
+        };
+        std::vector<std::pair<std::string, LLVector3>> keys;
+        for (size_t i = 0; i < sk.bones.size(); ++i)
+        {
+            const MR::Bone& B = sk.bones[i];
+            if (B.volume || B.parent < 0 || B.name == "mPelvis") continue;
+            const V3 d = at((S32)i) - at(B.parent);
+            const V3 e = d - B.local;
+            if (e.x * e.x + e.y * e.y + e.z * e.z < 0.0005f * 0.0005f) continue;
+            keys.push_back({ B.name, LLVector3(d.x, d.y, d.z) });
+        }
+        if (keys.empty()) { err = "its joints are where Second Life's are: no deformer is needed"; return false; }
+        const S32 PRIORITY = 6;
+        const F32 dur = 1.f;
+        size_t size = 160;
+        for (const auto& k : keys) size += k.first.size() + 1 + 16 + 2 * 8;
+        out.assign(size, 0);
+        LLDataPackerBinaryBuffer dp(out.data(), (S32)out.size());
+        dp.packU16(KEYFRAME_MOTION_VERSION, "version");
+        dp.packU16(KEYFRAME_MOTION_SUBVERSION, "sub_version");
+        dp.packS32(PRIORITY, "base_priority");
+        dp.packF32(dur, "duration");
+        dp.packString(std::string(), "emote_name");
+        dp.packF32(0.f, "loop_in_point");
+        dp.packF32(dur, "loop_out_point");
+        dp.packS32(1, "loop");
+        dp.packF32(0.3f, "ease_in_duration");
+        dp.packF32(0.3f, "ease_out_duration");
+        dp.packU32(0, "hand_pose");
+        dp.packU32((U32)keys.size(), "num_joints");
+        for (const auto& k : keys)
+        {
+            dp.packString(k.first, "joint_name");
+            dp.packS32(PRIORITY, "joint_priority");
+            dp.packS32(0, "num_rot_keys");
+            dp.packS32(2, "num_pos_keys");
+            for (F32 t : { 0.f, dur })
+            {
+                dp.packU16(F32_to_U16(t, 0.f, dur), "time");
+                for (S32 c = 0; c < 3; ++c)
+                    dp.packU16(F32_to_U16(llclamp(k.second.mV[c], -LL_MAX_PELVIS_OFFSET, LL_MAX_PELVIS_OFFSET), -LL_MAX_PELVIS_OFFSET, LL_MAX_PELVIS_OFFSET), c == 0 ? "pos_x" : (c == 1 ? "pos_y" : "pos_z"));
+            }
+        }
+        dp.packS32(0, "num_constraints");
+        out.resize((size_t)dp.getCurrentSize());
+        count = (S32)keys.size();
+        return true;
+    }
+    void rigDeformerStop()
+    {
+        if (sRg.defLocal.isNull()) return;
+        if (isAgentAvatarValid()) { gAgentAvatarp->stopMotion(sRg.defLocal, true); gAgentAvatarp->removeMotion(sRg.defLocal); }
+        sRg.defLocal.setNull();
+    }
+    LLSD rigDeformer(Obj& body, const std::string& what)
+    {
+        if (what == "stop") { rigDeformerStop(); sL.hint = "The deformer stopped: your avatar has its own proportions again."; return LLSD().with("ok", true); }
+        std::vector<U8> bytes;
+        S32 n = 0;
+        std::string err;
+        if (!body.rig || !rigDeformerBytes(body, bytes, n, err)) return fail(err.empty() ? std::string("start a rig first") : err);
+        std::string name = cleanName(body.name);
+        if (name.empty()) name = "character";
+        if (what == "save")
+        {
+            const std::string path = gDirUtilp->add(subDir("export"), name + "_deformer.anim");
+            llofstream f(path, std::ios::binary);
+            if (!f.is_open()) return fail("the file could not be written");
+            f.write((const char*)bytes.data(), (std::streamsize)bytes.size());
+            f.close();
+            sL.hint = "Saved " + gDirUtilp->getBaseFileName(path, false) + " (" + std::to_string(n) + " joints): upload it as an animation, wear it looped with the mesh.";
+            return LLSD().with("ok", true).with("path", gDirUtilp->getBaseFileName(path, false));
+        }
+        if (what == "play")
+        {
+            // on this screen only, as the uploader's preview does
+            if (!isAgentAvatarValid()) return fail("your avatar is not ready");
+            rigDeformerStop();
+            LLUUID id;
+            id.generate();
+            LLKeyframeMotion* m = dynamic_cast<LLKeyframeMotion*>(gAgentAvatarp->createMotion(id));
+            if (!m) return fail("the animation could not be made");
+            LLDataPackerBinaryBuffer dp(bytes.data(), (S32)bytes.size());
+            if (!m->deserialize(dp, id, false)) { gAgentAvatarp->removeMotion(id); return fail("the animation could not be read"); }
+            gAgentAvatarp->startMotion(id);
+            sRg.defLocal = id;
+            sL.hint = "Your avatar has " + body.name + "'s proportions (" + std::to_string(n) + " joints moved), on this screen only. Stop ends it.";
+            return LLSD().with("ok", true);
+        }
+        if (what == "upload")
+        {
+            const S32 cost = LLAgentBenefitsMgr::current().getAnimationUploadCost();
+            const std::string data((const char*)bytes.data(), bytes.size());
+            const std::string label = body.name + " deformer";
+            LLNewBufferedResourceUploadInfo::uploadFinish_f finish = [label](LLUUID, LLSD)
+            {
+                sL.hint = label + " is in your Animations: wear it with the mesh (play it looped from a HUD or an AO).";
+                changed();
+            };
+            LLNewBufferedResourceUploadInfo::uploadFailure_f failure = [](LLUUID, LLSD, std::string reason)
+            {
+                sL.hint = "The deformer did not upload (" + (reason.empty() ? std::string("upload") : reason) + ").";
+                changed();
+                return true;
+            };
+            LLResourceUploadInfo::ptr_t info(std::make_shared<LLNewBufferedResourceUploadInfo>(
+                data, LLUUID::generateNewID(), label, std::string("Made with Mesh Lab (MasterGate Viewer)"), 0,
+                LLFolderType::FT_ANIMATION, LLInventoryType::IT_ANIMATION, LLAssetType::AT_ANIMATION,
+                LLFloaterPerms::getNextOwnerPerms("Uploads"), LLFloaterPerms::getGroupPerms("Uploads"), LLFloaterPerms::getEveryonePerms("Uploads"),
+                cost, LLUUID::null, false, finish, failure));
+            upload_new_resource(info);
+            sL.hint = "Uploading " + label + llformat(" (L$%d)...", cost);
+            return LLSD().with("ok", true).with("cost", cost);
+        }
+        return fail("do: save play stop upload");
+    }
+
+    // ---- sizes: a copy per size, pushed out or in along its normals, the rig kept (an approximation of
+    // standard sizes; fitted mesh still follows the shape sliders)
+    const char* RIG_SIZES[] = { "XXS", "XS", "S", "M", "L", "XL", "XXL" };
+    constexpr S32 RIG_SIZE_COUNT = 7;
+    S32 rigSizeIx(const std::string& s) { for (S32 i = 0; i < RIG_SIZE_COUNT; ++i) if (LLStringUtil::compareInsensitive(s, RIG_SIZES[i]) == 0) return i; return -1; }
+    LLSD rigSizes(Obj& o, const LLSD& a)
+    {
+        if (!o.rig || o.rig->stage < 2) return fail("bind first");
+        if (!o.rig->owner && !rigPartsOf(o).empty()) return fail("sizes are for clothes: select a part, not the body");
+        if (o.rig->role == ROLE_STATIC) return fail(o.name + " is not rigged (its role)");
+        const F32 step = a.has("step") ? llclamp((F32)a["step"].asReal(), 0.001f, 0.05f) : 0.004f;
+        std::vector<std::string> want;
+        if (a["sizes"].isArray()) for (const LLSD& x : llsd::inArray(a["sizes"])) want.push_back(x.asString());
+        else if (a.has("sizes"))
+        {
+            std::string t = a["sizes"].asString();
+            for (char& c : t) if (c == ',' || c == ';') c = ' ';
+            std::istringstream is(t);
+            for (std::string w; is >> w;) want.push_back(w);
+        }
+        else want = { "XXS", "XS", "S", "M", "L", "XL" };
+        const S32 base = rigSizeIx(a.has("base") ? a["base"].asString() : std::string("M"));
+        if (base < 0) return fail("base: XXS XS S M L XL XXL");
+        for (const auto& w : want) if (rigSizeIx(w) < 0) return fail("sizes: XXS XS S M L XL XXL");
+        pushUndo();
+        // the points' normals (each point: its faces' normals added)
+        std::vector<V3> N(o.mesh.p.size(), V3());
+        for (size_t fi = 0; fi < o.mesh.f.size(); ++fi)
+        {
+            const V3 fn = o.mesh.faceNormal((int)fi);
+            for (int v : o.mesh.f[fi].v) if (v >= 0 && (size_t)v < N.size()) N[(size_t)v] = N[(size_t)v] + fn;
+        }
+        for (V3& n : N) { const F32 l = sqrtf(n.x * n.x + n.y * n.y + n.z * n.z); n = l > 1e-9f ? n * (1.f / l) : V3(); }
+        const Obj src = o;   // the scene grows below: no reference into it
+        const U32 srcId = o.id;
+        const bool part = src.rig->owner != 0;
+        std::string made;
+        for (const auto& w : want)
+        {
+            const S32 si = rigSizeIx(w);
+            if (si == base) continue;
+            Obj c = src;
+            c.id = ++sL.idCounter;
+            c.name = uniqueName(src.name + "_" + RIG_SIZES[si]);
+            c.sel = false;
+            const F32 off = (F32)(si - base) * step;
+            for (size_t v = 0; v < c.mesh.p.size() && v < N.size(); ++v) c.mesh.p[v] = c.mesh.p[v] + N[v] * off;
+            auto r = std::make_shared<RigObj>(*src.rig);
+            if (part) r->group = RIG_SIZES[si];
+            c.rig = r;
+            sL.objs.push_back(c);
+            Obj& nc = sL.objs.back();
+            touch(nc);
+            r->topo = topoSig(nc.mesh);
+            r->bindPos = rigPoints(nc, *r);
+            r->bindTris = MR::triangles(nc.mesh);
+            r->ver = nc.ver;
+            made += (made.empty() ? "" : ", ") + nc.name;
+        }
+        if (made.empty()) return fail("no size other than the base");
+        if (part)
+        {
+            Obj* orig = rigFind(srcId);
+            if (orig && orig->rig && orig->rig->group.empty()) rigEdit(*orig)->group = RIG_SIZES[base];
+            sRgUpMode = UP_GROUPS;
+        }
+        sL.hint = "Sizes made: " + made + llformat(" (%.1f mm a size). ", step * 1000.f) +
+                  (part ? "Each is its own upload group: Upload sends one size after another." : "Each is its own object: upload them one by one.");
+        sL.dirty = true;
+        return LLSD().with("ok", true);
+    }
+
+    // ---- weight presets for a part: its role and bone in plain words
+    LLSD rigPresetApply(Obj& o, const std::string& id)
+    {
+        const RigPreset* p = nullptr;
+        for (const auto& x : RIG_PRESETS) if (id == x.id) p = &x;
+        if (!p) return fail("preset: clothes shoes hair skirt cape tail eyes teeth hat earrings necklace belt bracelet ring prop");
+        if (!o.rig || !o.rig->owner) return fail("make it a part of a character first (Part of...)");
+        const Obj* body = rigBodyOf(&o);
+        const MR::Points& bj = body && body->rig ? body->rig->joints : o.rig->joints;
+        std::string bone = p->bone;
+        const size_t sp = bone.find("<side>");
+        if (sp != std::string::npos)
+        {
+            F64 y = 0.0;
+            const std::vector<V3> P = rigPoints(o, *o.rig);
+            for (const V3& q : P) y += q.y;
+            bone.replace(sp, 6, y >= 0.0 ? "Left" : "Right");   // rig y: the character's left
+        }
+        // a bone the character does not have: the nearest it does
+        if (!bone.empty() && !bj.count(bone))
+        {
+            if (bone == "mFaceJaw" || bone == "mTail1") bone = bone == "mTail1" ? "mPelvis" : "mHead";
+            else if (bone.compare(0, 9, "mHandRing") == 0) bone = std::string("mWrist") + (bone.find("Left") != std::string::npos ? "Left" : "Right");
+            if (!bj.count(bone) && rigSkel().find(bone) < 0) bone.clear();
+        }
+        if (id == "eyes") bone = "eyes";   // each eye on its own bone (rigPartWeights)
+        pushUndo();
+        RigObj* r = rigEdit(o);
+        r->role = p->role;
+        r->partBone = bone;
+        if (p->role == ROLE_SOFT) r->stiff = p->stiff;
+        r->attach.clear();
+        r->proxy = 0;
+        rigPartBind(o);
+        rigWeightsDirty();
+        sL.hint = std::string(p->name) + ": " + rigPartLine(o) + (o.rig->role == ROLE_STATIC ? ", worn on " + o.rig->attach : std::string()) + ".";
+        sL.dirty = true;
+        return LLSD().with("ok", true);
+    }
+
+    // ---- the avatar complexity (ARC) the character adds when worn, about, before textures: the viewer's
+    // own formula on the triangles of each level of detail (the uploader's usual shares when Optimize made
+    // none), x1.2 for a rigged mesh; an Animesh counts its triangles its own way and adds its base cost
+    F64 rigWeightedTris(const F64 t[4], F32 radius)
+    {
+        const F32 maxD = 512.f;
+        const F32 dLowest = llmin(radius / 0.03f, maxD), dLow = llmin(radius / 0.06f, maxD), dMid = llmin(radius / 0.24f, maxD);
+        const F32 maxA = 102944.f, minA = 1.f;
+        F32 hA = llmin(F_PI * dMid * dMid, maxA), mA = llmin(F_PI * dLow * dLow, maxA), lA = llmin(F_PI * dLowest * dLowest, maxA), lwA = maxA;
+        lwA -= lA; lA -= mA; mA -= hA;
+        hA = llclamp(hA, minA, maxA); mA = llclamp(mA, minA, maxA); lA = llclamp(lA, minA, maxA); lwA = llclamp(lwA, minA, maxA);
+        const F32 tot = hA + mA + lA + lwA;
+        return (t[3] * hA + t[2] * mA + t[1] * lA + t[0] * lwA) / tot;
+    }
+    S32 rigArc(Obj& body)
+    {
+        static U64 cSig = 0;
+        static S32 cVal = 0;
+        const auto mem = rigMembers(body);
+        const bool am = body.rig && body.rig->animesh;
+        U64 sig = 1469598103934665603ULL ^ (U64)am;
+        for (const Obj* m : mem) { sig = (sig ^ (U64)(uintptr_t)m->rig.get()) * 1099511628211ULL; sig = (sig ^ m->ver ^ ((U64)m->hidden << 40)) * 1099511628211ULL; }
+        if (sig == cSig) return cVal;
+        cSig = sig;
+        F64 total = 0.0;
+        for (const Obj* m : mem)
+        {
+            if (m->hidden || !m->rig || m->rig->stage < 2) continue;
+            const F64 hi = (F64)m->mesh.numTris();
+            const F64 t[4] = { llmax(hi * 0.015, 1.0), llmax(hi * 0.0625, 1.0), llmax(hi * 0.25, 1.0), hi };
+            const bool rigged = m->rig->role != ROLE_STATIC;
+            F64 tris;
+            if (am && rigged)
+            {
+                // the charged triangles (a level over half the one above counts its excess), as the viewer does
+                F64 charged = t[3], allowed = t[3];
+                for (S32 i = 2; i >= 0; --i) { allowed = llclamp(allowed / 2.0, 64.0, t[i]); if (t[i] > allowed) charged += t[i] - allowed; }
+                tris = (1.5 * 0.001 * charged) / 0.06;
+            }
+            else
+            {
+                V3 lo, hiP;
+                const F32 radius = m->mesh.bounds(lo, hiP) ? 0.5f * sqrtf((hiP.x - lo.x) * (hiP.x - lo.x) + (hiP.y - lo.y) * (hiP.y - lo.y) + (hiP.z - lo.z) * (hiP.z - lo.z)) : 0.5f;
+                tris = rigWeightedTris(t, radius);
+            }
+            F64 shame = llmax(tris * 5.0, 2.0);
+            if (rigged) shame *= 1.2;
+            total += shame;
+        }
+        if (am) total += (15.0 / 0.06) * 5.0;
+        cVal = (S32)(total + 0.5);
+        return cVal;
     }
 
     // ---- the state the page and the panels read
@@ -20548,6 +21293,21 @@ namespace
         for (const auto& si : rigSteps(o)) steps.append(LLSD().with("name", si.name).with("tip", si.tip).with("done", si.done).with("open", si.open).with("why", si.why));
         s["steps"] = steps;
         s["summary"] = rigSummary(o);
+        s["mirrorPaint"] = sRg.mirrorPaint;
+        s["blend"] = sRg.blend;
+        s["deformerOn"] = sRg.defLocal.notNull();
+        s["animCost"] = LLAgentBenefitsMgr::current().getAnimationUploadCost();
+        {
+            LLSD pre = LLSD::emptyArray(), bl = LLSD::emptyArray(), sz = LLSD::emptyArray(), sc = LLSD::emptyArray();
+            for (const auto& x : RIG_PRESETS) pre.append(LLSD().with("id", x.id).with("name", x.name).with("tip", x.tip));
+            for (S32 i = 0; i < BOM_COUNT; ++i) bl.append(LLSD().with("id", BOM_IDS[i]).with("name", BOM_NAMES[i]));
+            for (S32 i = 0; i < RIG_SIZE_COUNT; ++i) sz.append(RIG_SIZES[i]);
+            for (const auto& n : sRg.scripts) sc.append(n);
+            s["presets"] = pre;
+            s["boms"] = bl;
+            s["sizes"] = sz;
+            s["scripts"] = sc;
+        }
         if (const Obj* wb = rigBodyOf(o))
             if (wb->rig)
             {
@@ -20592,6 +21352,19 @@ namespace
             join.append(x.name);
         }
         s["joinable"] = join;
+        // its face slots: used, Bake on Mesh, alpha cut; the parts it can copy its weights from
+        {
+            const std::vector<S32> ix = rigSlFaces(*o);
+            LLSD fs = LLSD::emptyArray();
+            for (S32 k = 0; k < MM::MAX_MATERIALS; ++k)
+                fs.append(LLSD().with("slot", k).with("used", ix[(size_t)k] >= 0).with("bom", r.bom[k] >= 0 && r.bom[k] < BOM_COUNT ? std::string(BOM_IDS[r.bom[k]]) : std::string())
+                                .with("cut", (size_t)k < r.cuts.size() ? r.cuts[(size_t)k] : std::string()));
+            s["faces"] = fs;
+            LLSD px = LLSD::emptyArray();
+            if (bo != o) for (const Obj* p : rigPartsOf(*bo)) if (p != o && p->rig && p->rig->stage >= 2 && p->rig->role != ROLE_STATIC && p->rig->proxy != o->id) px.append(p->name);
+            s["proxies"] = px;
+            s["deformable"] = bo->rig->keepProportions && bo->rig->stage >= 1;
+        }
         s["has"] = true;
         s["object"] = o->name;
         s["stage"] = r.stage;
@@ -20687,6 +21460,8 @@ namespace
             }
         }
         if (a.has("simple")) sRg.simple = a["simple"].asBoolean();
+        if (a.has("mirrorPaint")) sRg.mirrorPaint = a["mirrorPaint"].asBoolean();
+        if (a.has("blend")) sRg.blend = llclamp((F32)a["blend"].asReal(), 0.05f, 1.f);
         if (a.has("bodyNext")) { const S32 b = a["bodyNext"].isString() ? MR::bodyFromId(a["bodyNext"].asString()) : (S32)a["bodyNext"].asInteger(); if (b >= 0) sRg.body = llclamp(b, 0, (S32)MR::BODY_COUNT - 1); }
         if (a.has("upMode"))
         {
@@ -20741,7 +21516,7 @@ namespace
             pushUndo();
             RigObj* r = rigEdit(*o);
             if (a.has("role")) { const S32 ro = a["role"].isString() ? roleFromId(a["role"].asString()) : (S32)a["role"].asInteger(); if (ro < ROLE_SKIN || ro >= ROLE_COUNT) return fail("role: skin soft rigid static own"); r->role = ro; }
-            if (a.has("partBone")) { const std::string b = a["partBone"].asString(); if (!b.empty() && rigSkel().find(b) < 0) return fail("partBone: a Second Life bone (mHead, mEyeLeft...)"); r->partBone = b; }
+            if (a.has("partBone")) { const std::string b = a["partBone"].asString(); if (!b.empty() && b != "eyes" && rigSkel().find(b) < 0) return fail("partBone: a Second Life bone (mHead, mEyeLeft...) or eyes"); r->partBone = b; }
             if (a.has("stiff")) r->stiff = llclamp((F32)a["stiff"].asReal(), 0.f, 1.f);
             if (a.has("group")) r->group = a["group"].asString();
             if (a.has("attach")) r->attach = a["attach"].asString();
@@ -21018,8 +21793,44 @@ namespace
                 }
                 sL.dirty = true;
             }
+            else if (op == "deformer")
+            {
+                // the character's proportions as an animation (save, play here, upload)
+                const LLSD x = rigDeformer(*so, a.has("do") ? a["do"].asString() : std::string("save"));
+                if (x.has("ok") && !x["ok"].asBoolean()) return x;
+                if (x.has("path")) res["path"] = x["path"];
+                if (x.has("cost")) res["cost"] = x["cost"];
+            }
+            else if (op == "preset") { const LLSD x = rigPresetApply(*o, a["id"].asString()); if (x.has("ok") && !x["ok"].asBoolean()) return x; }
+            else if (op == "bom")
+            {
+                // Bake on Mesh: a face slot shows one of the avatar's baked textures (set in world by the script Export writes)
+                if (a["auto"].asBoolean())
+                {
+                    if (so->rig->stage < 2) return fail("bind first: the regions come from the weights");
+                    pushUndo();
+                    const size_t n = rigBomAuto(*so);
+                    sL.hint = n ? std::to_string(n) + (n == 1 ? " object shows" : " objects show") + " the avatar's baked skin (Bake on Mesh): head, upper and lower body by region, eyes on Eyes. Export writes the script that sets it in world."
+                                : std::string("Bake on Mesh was set that way already.");
+                }
+                else
+                {
+                    const S32 slot = (S32)a["slot"].asInteger();
+                    if (slot < 0 || slot >= MM::MAX_MATERIALS) return fail("slot: 0-7");
+                    const std::string ch = a["channel"].asString();
+                    const bool none = ch.empty() || ch == "none";
+                    const S32 b = none ? -1 : bomFromId(ch);
+                    if (b < 0 && !none) return fail("channel: none head upper lower eyes skirt hair leftarm leftleg aux1 aux2 aux3");
+                    pushUndo();
+                    rigEdit(*o)->bom[slot] = (S8)b;
+                    sL.hint = "Face " + std::to_string(slot + 1) + (b < 0 ? std::string(": its own material.") : std::string(": the avatar's baked ") + BOM_NAMES[b] + " (Bake on Mesh, set in world by the script Export writes).");
+                }
+                sL.dirty = true;
+            }
             else if (op == "check") { res["issues"] = rigLLSD()["issues"]; }
             else if (o->rig->stage < 2) return fail("bind first");
+            else if (op == "alpha_cuts") { const LLSD x = rigAlphaCuts(*o); if (x.has("ok") && !x["ok"].asBoolean()) return x; }
+            else if (op == "sizes") { const LLSD x = rigSizes(*o, a); if (x.has("ok") && !x["ok"].asBoolean()) return x; }
             else if (op == "smooth" || op == "fill" || op == "limit" || op == "prune" || op == "mirror" || op == "normalize")
             {
                 pushUndo();
@@ -21060,7 +21871,7 @@ namespace
                 const LLSD x = rigExtra(op, *so, a);
                 if (x.has("ok") && !x["ok"].asBoolean()) return x;
             }
-            else return fail("op: start remove join join_all leave part_bind guess marker mirror_markers fit bind cancel joint test smooth fill limit prune mirror normalize copy_from export upload check copy_body copy_devkit to_fitted from_fitted hands_classic face_off to_sl_shape export_gltf try_on map_*");
+            else return fail("op: start remove join join_all leave part_bind guess marker mirror_markers fit bind cancel joint test smooth fill limit prune mirror normalize copy_from export upload check copy_body copy_devkit to_fitted from_fitted hands_classic face_off to_sl_shape export_gltf try_on preset bom alpha_cuts sizes deformer map_*");
         }
         sSaveUI = true;
         changed();
@@ -21147,6 +21958,13 @@ namespace
             s << " P " << r.role << " " << rigTok(b ? b->name : std::string()) << " " << rigTok(r.partBone) << " " << r.stiff << " " << rigTok(r.group) << " "
               << rigTok(r.attach) << " " << rigTok(px ? px->name : std::string());
         }
+        if (r.anyBom() || !r.cuts.empty())
+        {
+            s << " X";
+            for (S8 b : r.bom) s << " " << (S32)b;
+            s << " " << r.cuts.size();
+            for (const auto& c : r.cuts) s << " " << rigTok(c);
+        }
         return s.str();
     }
     std::shared_ptr<RigObj> rigFromText(const std::string& t, const Obj& o)
@@ -21178,8 +21996,20 @@ namespace
         if (!s && r->stage >= 2) return nullptr;
         // a part (older projects end at the weights)
         std::string pt;
-        if (s >> pt && pt == "P")
+        while (s >> pt)
         {
+          if (pt == "X")
+          {
+            // Bake on Mesh per face slot, the alpha cuts
+            for (S8& b : r->bom) { S32 v = -1; s >> v; b = (S8)llclamp(v, -1, BOM_COUNT - 1); }
+            size_t nc = 0;
+            s >> nc;
+            r->cuts.clear();
+            for (size_t i = 0; i < nc && i < (size_t)MM::MAX_MATERIALS && s; ++i) { std::string c; s >> c; r->cuts.push_back(rigUntok(c)); }
+            continue;
+          }
+          if (pt != "P") break;
+          {
             std::string owner, bone, group, attach, proxy;
             S32 role = ROLE_SKIN;
             F32 stiff = 0.5f;
@@ -21193,6 +22023,7 @@ namespace
                 r->attach = rigUntok(attach);
                 r->proxyName = rigUntok(proxy);
             }
+          }
         }
         MR::setBinds(r->skin, rigSkel(), r->joints);
         r->topo = topoSig(o.mesh);
@@ -21204,7 +22035,7 @@ namespace
     }
 
 
-    void rigLeave() { rigTestStop(); rigPoseStop(); sRg.drag = 0; sRg.stroke.reset(); }
+    void rigLeave() { rigTestStop(); rigPoseStop(); rigDeformerStop(); sRg.drag = 0; sRg.stroke.reset(); }
     S32 rigStep(const Obj* o)
     {
         if (!o || !o->rig) return 0;
@@ -21256,6 +22087,7 @@ namespace
         else s += r.stage == 1 ? ", skeleton fitted" : ", markers";
         s += r.animesh ? ", Animesh" : (r.fitted ? ", fitted mesh" : ", on the bones");
         if (r.body == MR::BODY_HUMANOID) s += r.keepProportions ? ", its own proportions" : ", Second Life's shape";
+        if (r.stage >= 2) { const S32 arc = rigArc(*const_cast<Obj*>(b)); if (arc > 0) s += ", ARC about " + rigThousands(arc); }
         return s;
     }
     std::vector<std::string> rigAnimList() { std::vector<std::string> v; for (const auto& a : rigAnims()) v.push_back(a.name); return v; }
@@ -22034,10 +22866,11 @@ namespace
     // weights copied from a rigged surface (a devkit, your worn body): each point takes the nearest
     // point of its surface's weights; points farther than maxDist keep theirs. The binds stay the
     // rig's own (its joints), whatever the source's were.
-    std::string rigCopyFromFile(Obj& o, const MGCreatorDae::File& src, F32 maxDist)
+    std::string rigCopyFromFile(Obj& o, const MGCreatorDae::File& src, F32 maxDist, F32 blend = 1.f)
     {
         RigObj* r = rigEdit(o);
         rigPartOwn(r, o);   // a part weighted from a devkit keeps those weights
+        const MR::Skin was = r->skin;   // blend < 1: the new weights mixed with these (two devkits combined)
         std::vector<double> flat;
         for (const V3& p : rigPoints(o, *r)) { flat.push_back(p.x); flat.push_back(p.y); flat.push_back(p.z); }
         const MGCreatorWeights::Mat I = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
@@ -22058,6 +22891,22 @@ namespace
         r->skin = s;
         MR::setBinds(r->skin, sk, r->joints);
         MGCreatorWeights::limit(r->skin, 4, 0.001);
+        const bool mixed = blend < 0.999f && was.weights.size() == r->skin.weights.size() && !was.joints.empty();
+        if (mixed)
+        {
+            MR::Skin mix;
+            mix.weights.assign(r->skin.weights.size(), MGCreatorWeights::VertexWeights());
+            for (size_t v = 0; v < r->skin.weights.size(); ++v)
+            {
+                std::map<std::string, double> acc;
+                for (const auto& jw : was.weights[v]) if (jw.first >= 0 && (size_t)jw.first < was.joints.size()) acc[was.joints[(size_t)jw.first]] += (1.0 - blend) * jw.second;
+                for (const auto& jw : r->skin.weights[v]) acc[r->skin.joints[(size_t)jw.first]] += blend * jw.second;
+                for (const auto& kv : acc) mix.weights[v].push_back({ MR::jointIndex(mix, kv.first, MR::translate(V3())), kv.second });
+            }
+            r->skin = mix;
+            MR::setBinds(r->skin, sk, r->joints);
+            MGCreatorWeights::limit(r->skin, 4, 0.001);
+        }
         for (const auto& w : r->skin.weights) for (const auto& jw : w) if (sk.find(r->skin.joints[(size_t)jw.first]) >= 0 && sk.bones[(size_t)sk.find(r->skin.joints[(size_t)jw.first])].volume) r->fitted = true;
         if (r->stage < 2) r->stage = 2;
         r->topo = topoSig(o.mesh);
@@ -22065,7 +22914,8 @@ namespace
         r->bindTris = MR::triangles(o.mesh);
         r->ver = o.ver;
         rigWeightsDirty();
-        return std::to_string(st.changed) + " points took the weights" + (st.tooFar ? " (" + std::to_string(st.tooFar) + " too far kept theirs)" : std::string());
+        return std::to_string(st.changed) + " points took the weights" + (st.tooFar ? " (" + std::to_string(st.tooFar) + " too far kept theirs)" : std::string()) +
+               (mixed ? llformat(", mixed %d%% with the weights it had", (S32)(blend * 100.f + 0.5f)) : std::string());
     }
 
     // one bone's weights handed to another (classic hands, the face off, fitted off)
@@ -22260,7 +23110,7 @@ namespace
             const std::string e = MGPhoneCreator::bodyWeightSource(body);
             if (!e.empty()) return fail(e == "avatar" ? std::string("your avatar is not ready") : "your worn body could not be read (" + e + ")");
             pushUndo();
-            sL.hint = "From your body: " + rigCopyFromFile(o, body, a.has("distance") ? (F32)a["distance"].asReal() : 0.08f) + ". Only its weights were used.";
+            sL.hint = "From your body: " + rigCopyFromFile(o, body, a.has("distance") ? (F32)a["distance"].asReal() : 0.08f, a.has("blend") ? llclamp((F32)a["blend"].asReal(), 0.05f, 1.f) : sRg.blend) + ". Only its weights were used.";
             sL.dirty = true;
             return LLSD().with("ok", true);
         }
@@ -22269,8 +23119,9 @@ namespace
             if (sL.picking) return fail("busy");
             sL.picking = true;
             const U32 id = o.id;
+            const F32 blend = a.has("blend") ? llclamp((F32)a["blend"].asReal(), 0.05f, 1.f) : sRg.blend;
             LLFilePickerReplyThread::startPicker(
-                [id](const std::vector<std::string>& files, LLFilePicker::ELoadFilter, LLFilePicker::ESaveFilter)
+                [id, blend](const std::vector<std::string>& files, LLFilePicker::ELoadFilter, LLFilePicker::ESaveFilter)
                 {
                     sL.picking = false;
                     if (files.empty()) return;
@@ -22280,7 +23131,7 @@ namespace
                     MGCreatorDae::File dev;
                     if (!MGCreatorDae::read(files[0], dev) || dev.meshes.empty()) { sL.hint = "That devkit could not be read (a rigged .dae)."; changed(); return; }
                     pushUndo();
-                    sL.hint = "From " + gDirUtilp->getBaseFileName(files[0], false) + ": " + rigCopyFromFile(*ob, dev, 0.08f) + ".";
+                    sL.hint = "From " + gDirUtilp->getBaseFileName(files[0], false) + ": " + rigCopyFromFile(*ob, dev, 0.08f, blend) + ".";
                     sL.dirty = true;
                     changed();
                 },
