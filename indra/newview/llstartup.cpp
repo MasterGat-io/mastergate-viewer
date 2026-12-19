@@ -859,9 +859,13 @@ bool idle_startup()
         gSavedSettings.setString("FSInternalSkinCurrentTheme", gSavedSettings.getString("FSSkinCurrentThemeReadableName"));
         // </FS:Ansariel>
 
-        // <MG> no Favorites bar under the navigation bar: the MG Phone's Places app organizes
-        // landmarks (the skin hides the row; off here too, so script dialogs are placed for it)
-        gSavedSettings.setBOOL("ShowNavbarFavoritesPanel", false);
+        // <MG> the Favorites bar is back: earlier builds turned it off at every login, so it is
+        // switched on once (after that the View menu's choice is kept)
+        if (!gSavedSettings.getBOOL("MGFavoritesBarBack"))
+        {
+            gSavedSettings.setBOOL("ShowNavbarFavoritesPanel", true);
+            gSavedSettings.setBOOL("MGFavoritesBarBack", true);
+        }
         // </MG>
         // <FS:Ansariel> Notification not showing if hiding the UI
         gSavedSettings.setBOOL("FSInternalShowNavbarNavigationPanel", gSavedSettings.getBOOL("ShowNavbarNavigationPanel"));

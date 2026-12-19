@@ -273,6 +273,8 @@ namespace
         std::atomic<float> progress{ 0.f };
         std::atomic<bool> cancel{ false }, done{ false };
         U32 objId = 0, objVer = 0;
+        U32 undoGen = 0;              // the undo history when it started (its step was pushed then)
+        bool fitted = false;          // the start fitted the skeleton first (that stays when it is cancelled)
         U64 topo = 0;
         std::vector<V3> P;
         std::vector<MR::Tri> T;
@@ -295,6 +297,7 @@ namespace
         U32 selObj = 0;                             // the object the selection, pose and test belong to
         bool showAll = false;                       // every SL bone, not only the ones the mesh uses
         std::map<std::string, LLQuaternion> pose;   // Pose: each bone's turn (rig space)
+        std::vector<std::map<std::string, LLQuaternion>> poseUndo, poseRedo;   // Pose: Ctrl+Z / Ctrl+Y turn by turn
         MGMesh::Rig::Points posedJoints;            // Pose: the joints where the turns put them
         U32 poseVer = 0, posedVer = 0;
         std::string hoverBone;
@@ -414,6 +417,8 @@ namespace
         S32 snapTo = SN_GRID;
         F32 grid = 0.05f, angleStep = 15.f, scaleStep = 0.1f;
         bool absGrid = false;
+        bool follow = true;         // opened somewhere else (a teleport, a walk): the scene comes along
+        bool upSel = false;         // Ship, upload, export: only the selected objects (nothing selected: all)
         bool xray = false, wire = false, floor = true, mirrorX = false;
         bool prop = false;          // proportional editing
         F32 propR = 0.5f;
@@ -546,8 +551,18 @@ namespace
         for (const auto& o : s.objs) n += o.mesh.p.size() + o.mesh.f.size() * 4;
         return n;
     }
+    // one click that makes several changes is one undo step: UndoOnce over it lets only its first push through
+    S32 sUndoHold = 0;
+    bool sUndoHeldPushed = false;
+    U32 sUndoGen = 0;                // changes with every push, undo and redo
     void pushUndo()
     {
+        if (sUndoHold > 0)
+        {
+            if (sUndoHeldPushed) return;
+            sUndoHeldPushed = true;
+        }
+        ++sUndoGen;
         sL.undo.push_back(capture());
         sL.redo.clear();
         size_t total = 0;
@@ -562,11 +577,19 @@ namespace
     bool quvBusy();                  // Quick UV: a projector / texture move session is on (one undo step)
     void quvStop(bool keep);         // ends it: keep, or back to how it was
     std::shared_ptr<MM::UVP::Height> quvHeight(const std::string& path, S32 blurPx);   // a height picture (cached)
-    bool doUndo()
+    struct UndoOnce
+    {
+        UndoOnce() { if (sUndoHold++ == 0) sUndoHeldPushed = false; }
+        ~UndoOnce() { --sUndoHold; }
+    };
+    bool rigUndoFirst(bool redo);    // Rig: a drag ends, a bind is cancelled, Pose has its own steps
+    bool doUndo(bool rig = true)
     {
         if (quvBusy()) { quvStop(false); return true; }   // Ctrl+Z in a Quick UV session: the session goes
         if (sCv.on) curveStop();
+        if (rig && rigUndoFirst(false)) return true;
         if (sL.undo.empty()) return false;
+        ++sUndoGen;
         sL.redo.push_back(capture());
         apply(sL.undo.back());
         sL.undo.pop_back();
@@ -576,13 +599,18 @@ namespace
     bool doRedo()
     {
         if (quvBusy()) quvStop(true);
+        if (rigUndoFirst(true)) return true;
         if (sL.redo.empty()) return false;
+        ++sUndoGen;
         sL.undo.push_back(capture());
         apply(sL.redo.back());
         sL.redo.pop_back();
         sL.last.valid = false;
         return true;
     }
+    // what the undo / redo buttons show (in Pose: the pose's own steps)
+    bool canUndo() { return sRg.posing ? !sRg.poseUndo.empty() : (!sL.undo.empty() || sRg.job != nullptr); }
+    bool canRedo() { return sRg.posing ? !sRg.poseRedo.empty() : (!sL.redo.empty() && !sRg.job); }
 
     // ------------------------------------------------------------------ selection
     void setMode(S32 m)
@@ -4986,6 +5014,8 @@ namespace
     bool bakeBusy();
     F32 bakeProgress();
     const LLSD& shipSummary();
+    void upSelToggle();              // Ship: everything or only the selected objects
+    void bringHere();                // the scene in front of the resident
     LLSD paintLLSD();
     bool parseHex(const std::string& s, F32 out[3]);
     MM::ColourAdjust adjOf(const MatMap& m);
@@ -5785,9 +5815,9 @@ namespace
                 sep();
                 const bool pUndo = sWS == WS_PAINT && paintActive();
                 const LLSD pps = pUndo ? paintLLSD() : LLSD();
-                btn("undo", "", false, pUndo ? pps["undo"].asBoolean() : !sL.undo.empty(), pUndo ? "Undo the last stroke (Ctrl+Z)" : "Undo (Ctrl+Z)",
+                btn("undo", "", false, pUndo ? pps["undo"].asBoolean() : canUndo(), pUndo ? "Undo the last stroke (Ctrl+Z)" : "Undo (Ctrl+Z)",
                     [](MASK) { if (sWS == WS_PAINT && paintActive()) MGPhoneMeshLab::runCommand("mlab_paint_undo", LLSD()); else doUndo(); });
-                btn("redo", "", false, pUndo ? pps["redo"].asBoolean() : !sL.redo.empty(), pUndo ? "Redo the stroke (Ctrl+Y)" : "Redo (Ctrl+Shift+Z)",
+                btn("redo", "", false, pUndo ? pps["redo"].asBoolean() : canRedo(), pUndo ? "Redo the stroke (Ctrl+Y)" : "Redo (Ctrl+Shift+Z)",
                     [](MASK) { if (sWS == WS_PAINT && paintActive()) MGPhoneMeshLab::runCommand("mlab_paint_undo", LLSD().with("redo", true)); else doRedo(); });
                 sep();
                 btn("frame", "", false, hasObj, "Frame the selection (Home: everything; numpad 1 3 7: front, right, top)", [](MASK) { viewCmd("selected"); });
@@ -6141,7 +6171,7 @@ namespace
                     btn("cube", std::string("Physics: ") + PH_NAMES[llclamp(sOpt.phys, 0, PH_COUNT - 1)], "The physics shape: the uploader's own, the Lowest LOD, or a box (click to change; an object named <name>_PHYS always wins)",
                         true, [](MASK) { MGPhoneMeshLab::runCommand("mlab_opt", LLSD().with("phys", (sOpt.phys + 1) % PH_COUNT)); });
                     sep();
-                    btn("upload", "Upload", "Open the mesh uploader with the scene (and its LOD / physics files)", !sL.objs.empty(), [](MASK) { uploadScene(false); });
+                    btn("upload", "Upload", "Open the mesh uploader with the scene (and its LOD / physics files)", !sL.objs.empty(), [](MASK) { uploadScene(sL.upSel); });
                 }
                 else if (sWS == WS_MAT)
                 {
@@ -6175,14 +6205,16 @@ namespace
                         "One click: Mesh Lab rezzes a box at your work and Second Life draws your work on it with real lighting (only you see it). Stop deletes the box.", has,
                         [](MASK) { if (previewIsOn()) previewStop(); else { const LLSD r = previewStart(true); if (!r["ok"].asBoolean()) sL.hint = previewError(r["error"].asString()); } }, previewIsOn());
                     sep();
+                    btn("layers", sL.upSel ? "Selected only" : "Everything", "What goes up and out: every visible object, or only the selected ones (nothing selected: everything)",
+                        has, [](MASK) { upSelToggle(); }, sL.upSel);
                     btn("frame", "1 Check", "What goes up: faces, materials, sizes, the fee", has, [](MASK) { MGPhoneMeshLab::runCommand("mlab_ship_check", LLSD()); });
                     btn("upload", "2 Upload materials", "Upload the new or changed face materials (no dialog)", sh.isDefined() && (sh["upload"].asInteger() > 0 || sh["lupload"].asInteger() > 0),
                         [](MASK) { MGPhoneMeshLab::runCommand("mlab_ship_materials", LLSD()); });
-                    btn("upload", "3 Upload mesh", "Open the mesh uploader with the scene", has, [](MASK) { uploadScene(false); });
+                    btn("upload", "3 Upload mesh", "Open the mesh uploader with the objects that go up", has, [](MASK) { uploadScene(sL.upSel); });
                     btn("palette", "4 Apply materials", "Select the rezzed mesh (Ctrl+right-click it: Edit), then each face gets its material and repeats",
                         sh.isDefined() && ((S32)sh["done"].asInteger() > 0 || sh["plain"].asInteger() > 0), [](MASK) { MGPhoneMeshLab::runCommand("mlab_ship_apply", LLSD()); });
                     sep();
-                    btn("save", "Export .dae", "Save a Collada file (all visible objects; a linkset)", has, [](MASK) { exportDae(false); });
+                    btn("save", "Export .dae", "Save a Collada file (the objects that go up; a linkset)", has, [](MASK) { exportDae(sL.upSel); });
                 }
                 sep();
                 btn(compact ? "labels" : "compact", compact ? "Labels" : "Icons only", compact ? "Show the names under the icons" : "A smaller bar: icons only (the tips name them)", true,
@@ -6614,6 +6646,8 @@ namespace
                     num1("Angle step (deg)", "angstep", sL.angleStep, 1.f, 0.5f, 90.f, false, [](F32 v, bool) { sL.angleStep = v; sSaveUI = true; });
                     num1("Scale step", "scstep", sL.scaleStep, 0.01f, 0.001f, 1.f, false, [](F32 v, bool) { sL.scaleStep = v; sSaveUI = true; });
                     toggle("Absolute grid (from the anchor)", sL.absGrid, "Snap positions to the grid instead of moving in grid steps", [](MASK) { sL.absGrid = !sL.absGrid; sSaveUI = true; });
+                    toggle("Scene follows me", sL.follow, "Opening Mesh Lab somewhere else (after a teleport or a walk) brings the scene in front of you", [](MASK) { sL.follow = !sL.follow; sSaveUI = true; });
+                    buttons({ std::make_tuple(std::string("Bring the scene here"), std::string("Move the scene in front of you (undo steps move with it)"), !sL.objs.empty(), std::function<void(MASK)>([](MASK) { bringHere(); sL.hint = "Your work is in front of you again."; })) });
                     toggle("Proportional editing (O)", sL.prop, "Nearby points follow the selection softly", [](MASK) { sL.prop = !sL.prop; sSaveUI = true; });
                     num1("Proportional radius (m)", "propr", sL.propR, 0.01f, 0.005f, 100.f, false, [](F32 v, bool) { sL.propR = v; sSaveUI = true; });
                 }
@@ -7364,7 +7398,7 @@ namespace
                         pb.push_back(Btn(std::string(sOpt.phys == k ? "> " : "") + PH_NAMES[k], pt[k], sOpt.phys != k,
                                          std::function<void(MASK)>([k](MASK) { MGPhoneMeshLab::runCommand("mlab_opt", LLSD().with("phys", k)); })));
                     buttons(pb);
-                    buttons({ Btn("Upload", "Open the mesh uploader with the scene and its LOD / physics files", !sL.objs.empty(), std::function<void(MASK)>([](MASK) { uploadScene(false); })) });
+                    buttons({ Btn("Upload", "Open the mesh uploader with the scene and its LOD / physics files", !sL.objs.empty(), std::function<void(MASK)>([](MASK) { uploadScene(sL.upSel); })) });
                 }
                 // ---- texture tools on the face being edited
                 if (o && section("textools", "Texture tools", "shadesmooth"))
@@ -7424,8 +7458,9 @@ namespace
                         text("Live: updates a moment after each change.", L, y - 12, C_ACC, LLFontGL::LEFT, CW);
                         y -= 18;
                     }
-                    buttons({ std::make_tuple(std::string("Export .dae"), std::string("Save a Collada file (all visible objects; a linkset)"), !sL.objs.empty(), std::function<void(MASK)>([](MASK) { exportDae(false); })),
-                              std::make_tuple(std::string("Upload"), std::string("Open the mesh uploader with the scene"), !sL.objs.empty(), std::function<void(MASK)>([](MASK) { uploadScene(false); })) });
+                    toggle("Only the selected objects", sL.upSel, "Upload, export and the material check take only the selected objects (nothing selected: everything)", [](MASK) { upSelToggle(); });
+                    buttons({ std::make_tuple(std::string("Export .dae"), std::string("Save a Collada file (the objects that go up; a linkset)"), !sL.objs.empty(), std::function<void(MASK)>([](MASK) { exportDae(sL.upSel); })),
+                              std::make_tuple(std::string("Upload"), std::string("Open the mesh uploader with the objects that go up"), !sL.objs.empty(), std::function<void(MASK)>([](MASK) { uploadScene(sL.upSel); })) });
                     // ship: the materials uploaded with it, then put on the rezzed mesh's faces
                     const LLSD& sh = shipSummary();
                     if (sh.isDefined())
@@ -8345,7 +8380,7 @@ namespace
             A(sR.inner, "To quads", "", "face", ocmd(LLSD().with("op", "trisquads")), o, false, false, "Pairs of triangles become quads");
             A(sR.inner, "Look at LODs", "L", "lod", ocmd(LLSD().with("view", sOpt.view >= 0 ? -1 : 4)), activeObj() != nullptr, sOpt.view >= 0, false, "The 3D view shows the LOD Second Life draws from here");
             A(sR.inner, "Build LODs", "", "lod", ocmd(LLSD().with("op", "build")), activeObj() != nullptr, sOpt.useLods, false, "Make Medium, Low and Lowest now; they go up with the mesh");
-            A(sR.inner, "Upload", "", "upload", []() { uploadScene(false); }, has, false, false, "Open the mesh uploader with the scene and its LOD / physics files");
+            A(sR.inner, "Upload", "", "upload", []() { uploadScene(sL.upSel); }, has, false, false, "Open the mesh uploader with the scene and its LOD / physics files");
             A(sR.inner, "Frame", ".", "frame", []() { viewCmd("selected"); }, true, false, false, "Frame the selection");
             static const char* lk[5] = { "1", "2", "3", "4", "A" };
             static const char* ln[5] = { "Lowest", "Low", "Medium", "High", "Auto" };
@@ -8485,9 +8520,10 @@ namespace
               "Second Life draws your work on a box at your work, real lighting (only you see it)");
             A(sR.inner, "1 Check", "", "frame", cmd("mlab_ship_check", LLSD()), has, false, false, "What goes up: faces, materials, sizes, the fee");
             A(sR.inner, "2 Materials", "", "upload", cmd("mlab_ship_materials", LLSD()), sh.isDefined() && (sh["upload"].asInteger() > 0 || sh["lupload"].asInteger() > 0), false, false, "Upload the new or changed face materials");
-            A(sR.inner, "3 Mesh", "", "upload", []() { uploadScene(false); }, has, false, false, "Open the mesh uploader with the scene");
+            A(sR.inner, "3 Mesh", "", "upload", []() { uploadScene(sL.upSel); }, has, false, false, "Open the mesh uploader with the scene");
             A(sR.inner, "4 Apply", "", "palette", cmd("mlab_ship_apply", LLSD()), sh.isDefined() && ((S32)sh["done"].asInteger() > 0 || sh["plain"].asInteger() > 0), false, false, "Select the rezzed mesh, then each face gets its material");
-            A(sR.inner, "Export .dae", "", "save", []() { exportDae(false); }, has, false, false, "Save a Collada file");
+            A(sR.inner, "Export .dae", "", "save", []() { exportDae(sL.upSel); }, has, false, false, "Save a Collada file");
+            A(sR.inner, "Selected only", "", "layers", []() { upSelToggle(); }, has, sL.upSel, true, "Upload, export and the check take only the selected objects");
             A(sR.inner, "Legacy maps", "", "checker", cmd("mlab_ship_check", LLSD().with("legacy", !(sh.isDefined() && sh["legacy"].asBoolean()))), true, sh.isDefined() && sh["legacy"].asBoolean(), true,
               "Also diffuse / normal / specular textures for old viewers");
             A(sR.inner, "Frame all", "Home", "frame", []() { viewCmd("all"); }, has, false, false, "Frame everything");
@@ -9767,6 +9803,7 @@ namespace
         d["absGrid"] = sL.absGrid; d["xray"] = sL.xray; d["wireAll"] = sL.wire; d["floor"] = sL.floor; d["mirrorX"] = sL.mirrorX;
         d["uvScale"] = sL.uvScale; d["lodDiv"] = sL.lodDiv; d["project"] = sL.project;
         d["matView"] = sL.matView;
+        d["follow"] = sL.follow; d["upSel"] = sL.upSel;
         d["rigSimple"] = sRg.simple; d["rigUp"] = sRgUpMode; d["rigMirror"] = sRg.mirrorPaint; d["rigBlend"] = sRg.blend;
         d["uvBg"] = sL.uvBg; d["uvImg"] = sL.uvImg; d["uvBgA"] = sL.uvBgA;
         d["ws"] = sWS;
@@ -9842,6 +9879,8 @@ namespace
         sL.mirrorX = d["mirrorX"].asBoolean();
         if (d.has("uvScale")) sL.uvScale = llclamp((F32)d["uvScale"].asReal(), 0.01f, 100.f);
         if (d.has("matView")) sL.matView = d["matView"].asBoolean();
+        if (d.has("follow")) sL.follow = d["follow"].asBoolean();
+        sL.upSel = d["upSel"].asBoolean();
         if (d.has("uvBg")) sL.uvBg = llclamp((S32)d["uvBg"].asInteger(), 0, 3);
         sL.uvImg = d["uvImg"].asString();
         if (d.has("uvBgA")) sL.uvBgA = llclamp((F32)d["uvBgA"].asReal(), 0.2f, 1.f);
@@ -9889,13 +9928,41 @@ namespace
         sL.anchored = true;
     }
 
+    void rigMapShift(const LLVector3d& d);   // a file being mapped moves with the scene
+
+    // the scene moves in front of the resident: its objects, its undo steps, the 3D cursor and a file
+    // being mapped all move by the same amount, so Ctrl+Z keeps working there
     void bringHere()
     {
-        const LLVector3d old = sL.anchor;
+        const LLVector3d old = sL.anchor, oldCursor = sL.cursor;
         setAnchorHere();
         const LLVector3d d = sL.anchor - old;
+        sL.cursor = oldCursor + d;
         for (auto& o : sL.objs) { o.pos += d; touch(o); }
+        for (auto* v : { &sL.undo, &sL.redo }) for (Snap& s : *v) for (Obj& o : s.objs) o.pos += d;
+        rigMapShift(d);
     }
+
+    // the avatar this far from the scene: after a teleport or a walk the work is out of sight
+    const F64 FOLLOW_DIST = 24.0;
+    bool farFromScene() { return sL.anchored && dist_vec(gAgent.getPositionGlobal(), sL.anchor) > FOLLOW_DIST; }
+    void followHere()
+    {
+        const F64 away = dist_vec(gAgent.getPositionGlobal(), sL.anchor);
+        if (sL.objs.empty()) { setAnchorHere(); return; }
+        bringHere();
+        sL.hint = llformat("Your scene came with you (it was %d m away). Snapping > \"Scene follows me\" turns this off.", (S32)(away + 0.5));
+        changed();
+    }
+
+    // what goes up (Ship, upload, export): every visible object, or only the selected ones
+    bool shipSelOnly()
+    {
+        if (!sL.upSel) return false;
+        for (const Obj& o : sL.objs) if (o.sel && !o.hidden && !o.mesh.f.empty()) return true;
+        return false;   // nothing selected: everything
+    }
+    bool inShip(const Obj& o, bool selOnly) { return !o.hidden && !o.mesh.f.empty() && (!selOnly || o.sel); }
 
     // ------------------------------------------------------------------ export, upload, import
     // the objects that go up (LOD / physics objects go inside their object: see Optimize); src gets
@@ -13532,6 +13599,11 @@ namespace
         r["ok"] = true;
         r["max"] = sShip.maxSize;
         r["items"] = LLSD::emptyArray();
+        const bool selOnly = shipSelOnly();
+        S32 inScope = 0;
+        for (const Obj& o : sL.objs) if (inShip(o, selOnly)) ++inScope;
+        r["scope"] = selOnly ? "selected" : "all";
+        r["objects"] = inScope;
         S32 cost = 0, toUpload = 0, done = 0, pending = 0, plain = 0, resized = 0, lcost = 0, lupload = 0, lpending = 0;
         F64 memory = 0.0;
         const LLUUID tfolder = sShip.legacy ? texFolder() : LLUUID::null;
@@ -13539,7 +13611,7 @@ namespace
         const bool texReady = tfolder.notNull() && gInventory.isCategoryComplete(tfolder);
         for (const Obj& o : sL.objs)
         {
-            if (o.hidden || o.mesh.f.empty()) continue;
+            if (!inShip(o, selOnly)) continue;
             const std::vector<int> slots = usedSlots(o);
             for (size_t fi = 0; fi < slots.size(); ++fi)
             {
@@ -13642,9 +13714,10 @@ namespace
         const std::string dir = gDirUtilp->add(subDir("ship"), safeStem(sL.project));
         if (!LLFile::isdir(dir)) LLFile::mkdir(dir);
         S32 sent = 0, failed = 0;
+        const bool selOnly = !one && shipSelOnly();
         for (const Obj& o : sL.objs)
         {
-            if (o.hidden || o.mesh.f.empty()) continue;
+            if (!inShip(o, selOnly)) continue;
             if (one && o.name != onlyObj) continue;
             for (int k : one ? std::vector<int>{ onlySlot } : usedSlots(o))
             {
@@ -13692,7 +13765,7 @@ namespace
             const LLUUID tdest = texFolder();
             for (const Obj& o : sL.objs)
             {
-                if (o.hidden || o.mesh.f.empty()) continue;
+                if (!inShip(o, selOnly)) continue;
                 for (int k : usedSlots(o))
                 {
                     const MatMap& m = o.mat[k];
@@ -13830,7 +13903,8 @@ namespace
         }
         if (prims.empty()) { sL.hint = "Select the rezzed mesh first (in Second Life's build tools)."; changed(); return fail("no_selection"); }
         std::vector<const Obj*> vis;
-        for (const Obj& o : sL.objs) if (!o.hidden && !o.mesh.f.empty()) vis.push_back(&o);
+        const bool selOnly = shipSelOnly();
+        for (const Obj& o : sL.objs) if (inShip(o, selOnly)) vis.push_back(&o);
         if (vis.empty()) return fail("empty");
         // the object each prim is: its name, else its size (the uploader keeps the parts' sizes)
         auto dimsOf = [](const Obj& o)
@@ -16152,6 +16226,8 @@ namespace
         s["angleStep"] = sL.angleStep;
         s["scaleStep"] = sL.scaleStep;
         s["absGrid"] = sL.absGrid;
+        s["follow"] = sL.follow;
+        s["upSel"] = sL.upSel;
         s["xray"] = sL.xray;
         s["wire"] = sL.wire;
         s["floor"] = sL.floor;
@@ -16167,8 +16243,8 @@ namespace
         s["seamAngle"] = sL.seamAngle;
         s["uvScale"] = sL.uvScale;
         s["lodDiv"] = sL.lodDiv;
-        s["undo"] = !sL.undo.empty();
-        s["redo"] = !sL.redo.empty();
+        s["undo"] = canUndo();
+        s["redo"] = canRedo();
         s["objects"] = LLSD::emptyArray();
         for (S32 i = 0; i < isz(sL.objs.size()); ++i)
         {
@@ -16479,9 +16555,18 @@ namespace
         toolOn(on);
     }
 
+    void upSelToggle()
+    {
+        sL.upSel = !sL.upSel;
+        sSaveUI = true;
+        if (shipSummary().isDefined()) MGPhoneMeshLab::runCommand("mlab_ship_check", LLSD());   // the figures for the new choice
+        changed();
+    }
+
     void openLab()
     {
         if (!sL.anchored) setAnchorHere();
+        else if (sL.follow && farFromScene()) followHere();
         loadUI();
         static bool sRestored = false;
         if (sL.objs.empty() && !sRestored)
@@ -17052,7 +17137,7 @@ namespace
     }
 
     // a failed change is taken back whole, and leaves nothing to redo
-    void aiTakeBack() { if (doUndo() && !sL.redo.empty()) sL.redo.pop_back(); }
+    void aiTakeBack() { if (doUndo(false) && !sL.redo.empty()) sL.redo.pop_back(); }
 
     // the camera on the scene or one object, from a named side ("iso" = front right, from above), or
     // "camera": where a photo was taken from {azimuth (0 front, 90 right, 180 back, 270 left), elevation
@@ -18778,7 +18863,13 @@ namespace
         if (it == sRg.posed.end() || it->second.size() != o.mesh.p.size()) return nullptr;
         return &it->second;
     }
-    void rigPoseStop() { sRg.posing = false; sRg.pose.clear(); sRg.posedJoints.clear(); sRg.posed.clear(); sRg.posedObj = 0; }
+    void rigPoseStop() { sRg.posing = false; sRg.pose.clear(); sRg.poseUndo.clear(); sRg.poseRedo.clear(); sRg.posedJoints.clear(); sRg.posed.clear(); sRg.posedObj = 0; }
+    void rigPosePush()
+    {
+        sRg.poseUndo.push_back(sRg.pose);
+        sRg.poseRedo.clear();
+        if (sRg.poseUndo.size() > 64) sRg.poseUndo.erase(sRg.poseUndo.begin());
+    }
     // the joints to draw and pick: posed while posing, else the rig's own
     const MR::Points& rigShownJoints(const Obj& o, const RigObj& r)
     {
@@ -18922,12 +19013,22 @@ namespace
     {
         if (!o.rig) return fail("no_rig");
         if (sRg.job) return fail("busy");
-        if (o.rig->stage < 1 || o.rig->joints.empty()) { const LLSD f = rigFit(o); if (f.has("ok") && !f["ok"].asBoolean()) return f; }
+        pushUndo();   // one step: the fit it may need and the weights (Ctrl+Z while it runs cancels it)
+        const U32 gen = sUndoGen;
+        bool fitted = false;
+        if (o.rig->stage < 1 || o.rig->joints.empty())
+        {
+            const LLSD f = rigFit(o);
+            if (f.has("ok") && !f["ok"].asBoolean()) { if (sUndoGen == gen && !sL.undo.empty()) sL.undo.pop_back(); return f; }
+            fitted = true;
+        }
         RigObj* r = rigEdit(o);
         if (a.has("faceWeights")) r->faceWeights = a["faceWeights"].asBoolean();
         auto job = std::make_shared<RigJob>();
         job->objId = o.id;
         job->objVer = o.ver;
+        job->undoGen = gen;
+        job->fitted = fitted;
         job->topo = topoSig(o.mesh);
         job->P = rigPoints(o, *r);
         job->T = MR::triangles(o.mesh);
@@ -19251,11 +19352,13 @@ namespace
         if (!o || !o->rig) return;
         if (!job->ok)
         {
+            // nothing changed since its start (no fit): its undo step is dropped
+            if (job->undoGen == sUndoGen && !job->fitted && !sL.undo.empty()) sL.undo.pop_back();
             sL.hint = job->err == "cancelled" ? std::string("Bind cancelled.") : "Bind failed (" + job->err + ").";
             changed();
             return;
         }
-        pushUndo();
+        if (job->undoGen != sUndoGen) pushUndo();   // undone or changed meanwhile: a step of its own
         RigObj* r = rigEdit(*o);
         r->skin = job->out;
         r->joints = job->joints;
@@ -19508,6 +19611,43 @@ namespace
     };
     RigGiz sGz;
 
+    bool rigUndoFirst(bool redo)
+    {
+        // a drag or a stroke under way ends first (its undo step, once made, is the one undone)
+        if (sRg.drag) { sRg.drag = 0; sRg.moved = false; sRg.stroke.reset(); sGz.part = 0; }
+        if (sRg.job)
+        {
+            if (redo) return true;   // nothing to redo while binding
+            std::shared_ptr<RigJob> job = sRg.job;
+            job->cancel = true;
+            sRg.job.reset();
+            // back to before the bind (the fit it made too), unless something else was done meanwhile
+            if (job->undoGen == sUndoGen && !sL.undo.empty()) { ++sUndoGen; apply(sL.undo.back()); sL.undo.pop_back(); }
+            sL.hint = "Bind cancelled.";
+            changed();
+            return true;
+        }
+        if (sRg.posing)
+        {
+            // Pose is a preview: its turns go back one by one and the rig is left alone
+            auto& from = redo ? sRg.poseRedo : sRg.poseUndo;
+            auto& to = redo ? sRg.poseUndo : sRg.poseRedo;
+            if (from.empty())
+            {
+                sL.hint = redo ? "Nothing to redo in the pose." : "Nothing more to undo in the pose. Leave Pose (P) to undo rig changes.";
+                changed();
+                return true;
+            }
+            to.push_back(sRg.pose);
+            sRg.pose = from.back();
+            from.pop_back();
+            ++sRg.poseVer;
+            changed();
+            return true;
+        }
+        return false;
+    }
+
     // the joint and every joint under it (with the bones' ends)
     std::vector<std::string> rigBelow(const RigObj& r, const std::string& bone)
     {
@@ -19690,7 +19830,7 @@ namespace
             const S32 dx = x - sRg.pressX, dy = y - sRg.pressY;
             if (dx * dx + dy * dy < 9) return;
             sRg.moved = true;
-            if (!sRg.posing) pushUndo();
+            if (sRg.posing) rigPosePush(); else pushUndo();
         }
         if (sRg.posing && sGz.joint && sGz.part >= 11)
         {
@@ -21434,10 +21574,10 @@ namespace
             const bool on = a["posing"].asBoolean();
             Obj* po = rigBodyOf(rigObj());
             if (on && (!po || !po->rig || po->rig->stage < 2)) return fail("bind first: Pose bends the mesh by its weights");
-            if (on) { rigTestStop(); sRg.posing = true; sRg.tool = RT_JOINT; ++sRg.poseVer; sL.hint = "Pose: click a bone, turn it with the gizmo's rings; the mesh bends with its weights. Only a preview: the rig is unchanged."; }
+            if (on) { rigTestStop(); sRg.posing = true; sRg.tool = RT_JOINT; sRg.poseUndo.clear(); sRg.poseRedo.clear(); ++sRg.poseVer; sL.hint = "Pose: click a bone, turn it with the gizmo's rings; the mesh bends with its weights. Only a preview: the rig is unchanged."; }
             else rigPoseStop();
         }
-        if (a["poseReset"].asBoolean()) { sRg.pose.clear(); ++sRg.poseVer; }
+        if (a["poseReset"].asBoolean() && !sRg.pose.empty()) { rigPosePush(); sRg.pose.clear(); ++sRg.poseVer; }
         if (a.has("radius")) sRg.rPx = llclamp((F32)a["radius"].asReal(), 4.f, 400.f);
         if (a.has("strength")) sRg.strength = llclamp((F32)a["strength"].asReal(), 0.01f, 1.f);
         if (a.has("step"))
@@ -21742,6 +21882,7 @@ namespace
             }
             else if (op == "wear")
             {
+                UndoOnce once;   // its changes and conversions undo together
                 // who wears it, in plain words: the options (and conversions, once bound) that it means
                 const std::string w = a["who"].asString();
                 if (w != "avatar" && w != "character" && w != "animesh") return fail("who: avatar character animesh");
@@ -22203,6 +22344,7 @@ namespace
         F32 slShare = 0.f;
     };
     RigMap sMap;
+    void rigMapShift(const LLVector3d& d) { if (sMap.on) sMap.at += d; }
     bool mapOn() { return sMap.on; }
     void rigDropPending()
     {
@@ -23677,6 +23819,18 @@ namespace MGPhoneMeshLab
         if (sLastFrame == gFrameCount) return;   // the phone and the Claude bridge both call it
         sLastFrame = gFrameCount;
         if (sL.ping.getElapsedTimeF32() > 12.f) { closeLab(); return; }   // the page left the app
+        {
+            // a teleport (or a long jump) while open: the scene comes along
+            static LLVector3d sLastAt;
+            static bool sHasAt = false;
+            const LLVector3d at = gAgent.getPositionGlobal();
+            if (gAgent.getTeleportState() == LLAgent::TELEPORT_NONE && isAgentAvatarValid())
+            {
+                if (sHasAt && dist_vec(at, sLastAt) > FOLLOW_DIST && sL.follow && farFromScene()) followHere();
+                sLastAt = at;
+                sHasAt = true;
+            }
+        }
         // keep the mouse in the 3D view, unless the resident took another tool (build tools...)
         LLToolMgr* tm = LLToolMgr::getInstance();
         if (sTool && tm->getBaseTool() != sTool && tm->getBaseTool() == LLToolPie::getInstance()) tm->setTransientTool(sTool);
@@ -23797,6 +23951,8 @@ namespace MGPhoneMeshLab
             if (args.has("checker")) { sL.checker = args["checker"].asBoolean(); if (sL.checker) sL.stretch = false; }
             if (args.has("stretch")) sL.stretch = args["stretch"].asBoolean();
             if (args.has("matView")) sL.matView = args["matView"].asBoolean();
+            if (args.has("follow")) sL.follow = args["follow"].asBoolean();
+            if (args.has("upSel") && args["upSel"].asBoolean() != sL.upSel) upSelToggle();
             // the UV editor's picture behind the islands, its brightness, the face filter
             if (args.has("uvBg")) { sL.uvBg = llclamp((S32)args["uvBg"].asInteger(), 0, 3); if (sL.uvBg == 3 && sL.uvImg.empty()) uvPickImage(); }
             if (args.has("uvBgA")) sL.uvBgA = llclamp((F32)args["uvBgA"].asReal(), 0.2f, 1.f);
@@ -23955,8 +24111,8 @@ namespace MGPhoneMeshLab
             return fail("what");
         }
         if (cmd == "mlab_import") { importAny(!args.has("yup") || args["yup"].asBoolean()); return ok; }
-        if (cmd == "mlab_export") { exportDae(args["selected"].asBoolean()); return ok; }
-        if (cmd == "mlab_upload") { uploadScene(args["selected"].asBoolean()); return LLSD().with("ok", true).with("hint", sL.hint); }
+        if (cmd == "mlab_export") { exportDae(args.has("selected") ? args["selected"].asBoolean() : sL.upSel); return ok; }
+        if (cmd == "mlab_upload") { uploadScene(args.has("selected") ? args["selected"].asBoolean() : sL.upSel); return LLSD().with("ok", true).with("hint", sL.hint); }
         if (cmd == "mlab_view") { viewCmd(args["view"].asString()); return ok; }
         if (cmd == "mlab_preview")
         {
@@ -24239,7 +24395,7 @@ namespace MGPhoneMeshLab
             return sShip.summary;
         }
         if (cmd == "mlab_ship_materials") return shipMaterials();
-        if (cmd == "mlab_ship_mesh") { uploadScene(false); return LLSD().with("ok", true).with("hint", sL.hint); }
+        if (cmd == "mlab_ship_mesh") { uploadScene(sL.upSel); return LLSD().with("ok", true).with("hint", sL.hint); }
         if (cmd == "mlab_ship_apply") return shipApply();
         // ---- 3D painting
         if (cmd == "mlab_paint_start") return paintStart(args);

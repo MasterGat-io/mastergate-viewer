@@ -4,7 +4,7 @@
 <!-- <FS:Zi> visible="false" to hide the panel on the login screen -->
 <!-- <MG> main_view.xml includes this panel with background_visible="false", which overrides the
      root attributes below: the solid background (MgTopBarBg) is on the navigation row's layout_panel.
-     The favorites row is not shown (the Places app on the MG Phone organizes landmarks). -->
+     The favorites row has the same solid background. -->
 <panel
  mouse_opaque="false"
  background_visible="true"
@@ -224,10 +224,14 @@
 <!-- Favorites Bar visibility panel -->
 <layout_panel
  mouse_opaque="false"
+ background_visible="true"
+ background_opaque="true"
+ bg_opaque_color="MgTopBarBg"
+ bg_alpha_color="MgTopBarBg"
  height="15"
  layout="topleft"
  name="favorites_bar_visibility_panel"
- visible="false"
+ visibility_control="FSInternalShowNavbarFavoritesPanel"
  auto_resize="false">
 
   <favorites_bar
