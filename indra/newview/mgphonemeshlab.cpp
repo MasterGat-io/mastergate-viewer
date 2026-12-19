@@ -205,6 +205,21 @@ namespace
         "Props and jewellery that need no rig: uploaded apart, worn on an attachment point.",
         "Weights painted or imported by hand: kept as they are when the body is bound again." };
     S32 roleFromId(const std::string& id) { for (S32 i = 0; i < ROLE_COUNT; ++i) if (id == ROLE_IDS[i]) return i; return -1; }
+    // how a character goes up, and the files waiting for the uploader
+    enum { UP_TOGETHER = 0, UP_APART, UP_GROUPS, UP_COUNT };
+    const char* UP_NAMES[UP_COUNT] = { "All together", "Each part apart", "By group" };
+    const char* UP_TIPS[UP_COUNT] = { "One upload, one linkset: worn or rezzed as one (an avatar, an Animesh)",
+                                      "Each part its own upload: hair, eyes and clothes worn and sold apart",
+                                      "One upload per group (a part's Group): a body, a head, an outfit..." };
+    struct RigUp
+    {
+        std::string label, path, hint;
+        S32 extra = 0;
+        bool rigged = true;
+    };
+    std::vector<RigUp> sRgUpQ;
+    size_t sRgUpAt = 0;
+    S32 sRgUpMode = UP_TOGETHER;
 
     enum { RT_MARKER = 0, RT_JOINT, RT_PAINT, RT_ERASE, RT_SMOOTH, RT_COUNT };
     const char* RT_NAMES[RT_COUNT] = { "Markers", "Joints", "Paint", "Erase", "Smooth" };
@@ -277,6 +292,7 @@ namespace
         std::vector<LLVector3> bpN;
         std::vector<S32> bpPiece;
         S32 strokePiece = -1;                  // the piece the stroke started on (-1: any)
+        bool simple = true;                    // Simple: the steps' own tools; All tools: conversions, options, exports
     };
     RigUI sRg;
 
@@ -1792,10 +1808,15 @@ namespace
     std::string rigToText(const RigObj& r);
     std::shared_ptr<RigObj> rigFromText(const std::string& t, const Obj& o);
     void rigResolveNames();
+    // the six steps in plain words (keys 1-6): done, open, and why one is closed
+    struct RigStepInfo { const char* name; const char* tip; bool done = false, open = false; std::string why; };
+    std::vector<RigStepInfo> rigSteps(const Obj* o);
+    std::string rigSummary(const Obj* o);
     S32 rigRoleGuess(const std::string& name);
     Obj* rigBodyOf(Obj* o);
     const Obj* rigBodyOf(const Obj* o);
     std::vector<Obj*> rigMembers(Obj& body);
+    std::vector<Obj*> rigPartsOf(const Obj& body);
     std::string rigDominantBone(const MR::Skin& s);
     std::vector<std::string> rigAnimList();
     void setWorkspace(S32 ws);
@@ -5646,17 +5667,14 @@ namespace
                     }
                     else
                     {
-                        // the five steps: done (+), the one you are on (lit), the locked ones dimmed (keys 1-5)
+                        // the six steps: done (+), the one you are on (lit), the locked ones dimmed with why (keys 1-6)
                         const S32 cur = rigStep(ro);
-                        static const char* SN[5] = { "Markers", "Fit", "Bind", "Test", "Fix" };
-                        static const char* ST[5] = { "Markers on the joints (1)", "Fit Second Life's skeleton to the markers (2)", "Automatic weights (3)",
-                                                     "Your avatar moves it: pick a motion (4, T)", "Weight brushes: Paint, Erase, Smooth (5)" };
-                        for (S32 i = 0; i < 5; ++i)
+                        const auto steps = rigSteps(ro);
+                        for (S32 i = 0; i < (S32)steps.size(); ++i)
                         {
-                            const bool done = stage >= 0 && ((i == 0 && stage >= 1) || (i == 1 && stage >= 1) || (i == 2 && stage >= 2));
-                            const bool open = i == 0 ? ro != nullptr : (i <= 2 ? stage >= 0 : stage >= 2);
-                            const std::string lab = (done && i != cur ? std::string("+ ") : std::to_string(i + 1) + " ") + (i == 0 && stage < 0 ? "Start" : SN[i]);
-                            btn("", lab, i == cur, open && !(i == 2 && sRg.job), ST[i], rc(LLSD().with("step", i)));
+                            const RigStepInfo& si = steps[(size_t)i];
+                            const std::string lab = (si.done && i != cur ? std::string("+ ") : std::to_string(i + 1) + " ") + si.name;
+                            btn("", lab, i == cur, si.open, si.open ? std::string(si.tip) : si.why + ". " + si.tip, rc(LLSD().with("step", i)));
                         }
                         sep();
                         // the step's own tools
@@ -6900,6 +6918,19 @@ namespace
                         static const char* STG[3] = { "Markers", "Skeleton fitted", "Bound" };
                         label("Stage", STG[llclamp(rg->stage, 0, 2)], C_TXT);
                         label("Body", MR::bodyDef(rg->body).name, C_TXT);
+                        // what it is as it stands, in one line
+                        if (visible(y, y - 28)) text(rigSummary(o), L, y - 12, C_ACC, LLFontGL::LEFT, CW);
+                        y -= 30;
+                        // who will wear it: the options (and conversions) that means, in plain words
+                        {
+                            const RigObj& br = *rigBodyOf(o)->rig;
+                            const bool av = !br.animesh && br.fitted && !(br.body == MR::BODY_HUMANOID && br.keepProportions);
+                            const bool ch = !br.animesh && !br.fitted && br.keepProportions;
+                            buttons({ Btn(std::string(av ? "> " : "") + "Any avatar", "Fitted mesh in Second Life's shape: the shape sliders fit it to whoever wears it (clothes, bodies to sell)", !av, rc(LLSD().with("op", "wear").with("who", "avatar"))),
+                                      Btn(std::string(ch ? "> " : "") + "Its own shape", "A character of its own: the avatar becomes it, its proportions kept (joint positions)", !ch, rc(LLSD().with("op", "wear").with("who", "character"))),
+                                      Btn(std::string(br.animesh ? "> " : "") + "Animesh", "An object that moves by itself (a pet, an NPC)", !br.animesh, rc(LLSD().with("op", "wear").with("who", "animesh"))) });
+                        }
+                        toggle("All tools", !sRg.simple, "Off: the steps' own tools. On: conversions, every option, more exports", rc(LLSD().with("simple", !sRg.simple)));
                         if (rg->stage == 0 || sRg.tool == RT_MARKER)
                         {
                             const MR::MarkerDef* d = MR::markerDef(sRg.marker);
@@ -6968,11 +6999,11 @@ namespace
                                                                 : "Edit joints: arrows / squares move a joint inside the mesh, rings turn the bones below it", L, y - 12, C_DIM, LLFontGL::LEFT, CW);
                         y -= 30;
                         buttons({ Btn(std::string(!sRg.posing && sRg.tool == RT_JOINT ? "> " : "") + "Edit joints (J)", "Move and turn joints inside the mesh (the mesh stays)", true, rc(LLSD().with("posing", false).with("tool", (S32)RT_JOINT))),
-                                  Btn(std::string(sRg.posing ? "> " : "") + "Pose (P)", "Turn bones and see the mesh bend with its weights", rg->stage >= 2, rc(LLSD().with("posing", !sRg.posing))),
-                                  Btn("Reset pose", "Back to the rest pose", sRg.posing, rc(LLSD().with("poseReset", true))) });
+                                  Btn(std::string(sRg.posing ? "> " : "") + "Pose (P)", rg->stage >= 2 ? "Turn bones and see the mesh bend with its weights" : "Bind first (Skin): Pose bends the mesh by its weights", rg->stage >= 2, rc(LLSD().with("posing", !sRg.posing))),
+                                  Btn("Reset pose", sRg.posing ? "Back to the rest pose" : "Only while posing (P)", sRg.posing, rc(LLSD().with("poseReset", true))) });
                         label("Selected", sRg.sel.empty() ? std::string("click a bone (Shift: several)") : (sRg.sel.size() == 1 ? sRg.bone : std::to_string(sRg.sel.size()) + " bones"), C_TXT);
                         toggle("Move children too (C)", sRg.gizChildren, "Moving a joint takes the joints below it along (a whole limb, finger or tail)", rc(LLSD().with("gizChildren", !sRg.gizChildren)));
-                        toggle("Show all bones (A)", sRg.showAll, "Every Second Life bone, not only the ones this mesh uses", rc(LLSD().with("showAll", !sRg.showAll)));
+                        if (!sRg.simple) toggle("Show all bones (A)", sRg.showAll, "Every Second Life bone, not only the ones this mesh uses", rc(LLSD().with("showAll", !sRg.showAll)));
                     }
                     if (rg->stage >= 2 && section("rig_weights", "Weights", "brush"))
                     {
@@ -6985,9 +7016,10 @@ namespace
                         toggle("Show weights (W)", sRg.showWeights, "The selected bone's weights as colours: blue none, red all", rc(LLSD().with("showWeights", !sRg.showWeights)));
                         buttons({ Btn("Smooth all", "Smooth every weight a little", true, rc(LLSD().with("op", "smooth"))), Btn("Fill gaps", "Points without weights take their neighbours'", true, rc(LLSD().with("op", "fill"))),
                                   Btn("Mirror L>R", "The left side's weights copied to the right", true, rc(LLSD().with("op", "mirror"))) });
-                        buttons({ Btn("Prune", "Drop weights under 5 percent", true, rc(LLSD().with("op", "prune"))), Btn("Limit 4", "At most 4 bones a point (Second Life's rule)", true, rc(LLSD().with("op", "limit"))),
-                                  Btn("From my body", "Your worn body's weights onto this mesh (only the weights)", true, rc(LLSD().with("op", "copy_body"))) });
-                        buttons({ Btn("From a devkit...", "A rigged .dae (a body devkit): its weights onto this mesh", true, rc(LLSD().with("op", "copy_devkit"))) });
+                        if (!sRg.simple) buttons({ Btn("Prune", "Drop weights under 5 percent", true, rc(LLSD().with("op", "prune"))), Btn("Limit 4", "At most 4 bones a point (Second Life's rule)", true, rc(LLSD().with("op", "limit"))) });
+                        const bool stat = rg->role == ROLE_STATIC;
+                        buttons({ Btn("From my body", stat ? "Not rigged (its role): give it another role first" : "Your worn body's weights onto this mesh (only the weights)", !stat, rc(LLSD().with("op", "copy_body"))),
+                                  Btn("From a devkit...", stat ? "Not rigged (its role): give it another role first" : "A rigged .dae (a body devkit): its weights onto this mesh", !stat, rc(LLSD().with("op", "copy_devkit"))) });
                     }
                     if (rg->stage >= 2 && section("rig_test", "Test on your avatar", "eye"))
                     {
@@ -7015,16 +7047,34 @@ namespace
                             if (visible(y, y - 28)) text(i["text"].asString() + (i["fix"].asString().empty() ? std::string() : "  > " + i["fix"].asString()), L, y - 12, lv >= 2 ? C_WARN : (lv == 1 ? C_TXT : C_DIM), LLFontGL::LEFT, CW);
                             y -= 30;
                         }
-                        buttons({ Btn("Upload", errs ? "Fix the errors first" : "Open the uploader with the rigged object", errs == 0, rc(LLSD().with("op", "upload"))),
-                                  Btn("Export .dae", "Save the rigged object as COLLADA", true, rc(LLSD().with("op", "export"))),
+                        // a character: how its parts go up
+                        if (!rigPartsOf(*rigBodyOf(o)).empty())
+                        {
+                            std::vector<Btn> um;
+                            for (S32 i = 0; i < UP_COUNT; ++i) um.push_back(Btn(std::string(sRgUpMode == i ? "> " : "") + UP_NAMES[i], UP_TIPS[i], sRgUpMode != i, rc(LLSD().with("upMode", i))));
+                            buttons(um);
+                            if (sRgUpMode == UP_GROUPS && rg->owner)
+                            {
+                                label("Its group", rg->group.empty() ? std::string("the body's") : rg->group, C_TXT);
+                                // a name of your own on MG Phone (Rig: Upload); here the quick ones
+                                buttons({ Btn("With the body", "It goes up in the body's upload", !rg->group.empty(), rc(LLSD().with("group", ""))),
+                                          Btn("Its own", "It goes up alone", rg->group != o->name, rc(LLSD().with("group", o->name))),
+                                          Btn("Outfit", "With the other parts in the group Outfit", rg->group != "Outfit", rc(LLSD().with("group", "Outfit"))) });
+                            }
+                        }
+                        if (sRgUpAt < sRgUpQ.size())
+                            buttons({ Btn(llformat("Next part (%d of %d)", (S32)sRgUpAt + 1, (S32)sRgUpQ.size()), "Load " + sRgUpQ[sRgUpAt].label + " into the uploader (after uploading the one there)", true, rc(LLSD().with("op", "upload_next"))) });
+                        buttons({ Btn("Upload", errs ? "Fix the errors first" : "Open the uploader with the rigged character (its LODs and physics from Optimize)", errs == 0, rc(LLSD().with("op", "upload"))),
+                                  Btn("Export .dae", "Save the rigged files (each upload's) in the export folder", true, rc(LLSD().with("op", "export"))),
                                   Btn("Export glTF", "A skinned glTF (Y up) for other tools", true, rc(LLSD().with("op", "export_gltf"))) });
                         buttons({ Btn("Try on in Creator Lab", "Open it in Creator Lab to wear, fit and drape on your avatar", true, rc(LLSD().with("op", "try_on"))) });
-                        if (visible(y, y - 14)) text("Convert", L, y - 11, C_DIM);
-                        y -= 15;
+                    }
+                    if (rg->stage >= 2 && !sRg.simple && section("rig_conv", "Convert", "history"))
+                    {
                         buttons({ Btn(rg->fitted ? "Fitted: off" : "Fitted: on", rg->fitted ? "Weights back on the bones only" : "Weights onto the collision volumes too (shape sliders)", true, rc(LLSD().with("op", rg->fitted ? "from_fitted" : "to_fitted"))),
                                   (rg->sets & MR::SET_HANDS) ? Btn("Classic hands", "The finger bones' weights onto the wrists (no Bento hands)", true, rc(LLSD().with("op", "hands_classic")))
                                                               : Btn("Bento hands", "Finger bones added: the hands' points share their weight with the fingers", true, rc(LLSD().with("op", "hands_bento"))),
-                                  Btn("Face off", "The face bones' weights onto the head", (rg->sets & MR::SET_FACE) != 0, rc(LLSD().with("op", "face_off"))) });
+                                  Btn("Face off", (rg->sets & MR::SET_FACE) ? "The face bones' weights onto the head" : "No face bones in this rig (Rig options: Face)", (rg->sets & MR::SET_FACE) != 0, rc(LLSD().with("op", "face_off"))) });
                         if (rg->body == MR::BODY_HUMANOID && rg->keepProportions)
                             buttons({ Btn("To Second Life's shape", "The mesh takes SL's proportions: no joint positions needed, the shape sliders apply", true, rc(LLSD().with("op", "to_sl_shape"))) });
                     }
@@ -7043,12 +7093,16 @@ namespace
                         }
                         buttons(row);
                         if (rg->sets & MR::SET_HANDS) num1("Fingers per hand", "rg_fi", (F32)rg->fingers, 1.f, 0.f, 5.f, true, set("fingers"));
-                        if (rg->body == MR::BODY_HUMANOID) toggle("Keep my proportions", rg->keepProportions, "On: the character keeps its own sizes (tick Include joint positions at upload). Off: it takes Second Life's shape and the shape sliders work",
-                               rc(LLSD().with("keepProportions", !rg->keepProportions)));
-                        toggle("Rigid parts", rg->rigid, "Each separate piece follows one bone, all of it (robots, armour plates, machines)", rc(LLSD().with("rigid", !rg->rigid)));
-                        toggle("Fitted mesh", rg->fitted, "Weights on the collision volumes too: the mesh follows the wearer's shape sliders", rc(LLSD().with("fitted", !rg->fitted)));
+                        if (!sRg.simple)
+                        {
+                            // Who will wear it (above) sets these; here each on its own
+                            if (rg->body == MR::BODY_HUMANOID) toggle("Keep my proportions", rg->keepProportions, "On: the character keeps its own sizes (tick Include joint positions at upload). Off: it takes Second Life's shape and the shape sliders work",
+                                   rc(LLSD().with("keepProportions", !rg->keepProportions)));
+                            toggle("Rigid parts", rg->rigid, "Each separate piece follows one bone, all of it (robots, armour plates, machines)", rc(LLSD().with("rigid", !rg->rigid)));
+                            toggle("Fitted mesh", rg->fitted, "Weights on the collision volumes too: the mesh follows the wearer's shape sliders", rc(LLSD().with("fitted", !rg->fitted)));
+                            toggle("Animesh", rg->animesh, "For an animated object instead of a wearable (the check adds Animesh's rules)", rc(LLSD().with("animesh", !rg->animesh)));
+                        }
                         if (rg->sets & MR::SET_FACE) toggle("Face weights", rg->faceWeights, "Weight the face bones (expressions); off: the head moves as one", rc(LLSD().with("faceWeights", !rg->faceWeights)));
-                        toggle("Animesh", rg->animesh, "For an animated object instead of a wearable (the check adds Animesh's rules)", rc(LLSD().with("animesh", !rg->animesh)));
                         num1("Facing (degrees)", "rg_fc", rg->frame.facing, 5.f, -180.f, 180.f, false, set("facing"));
                         buttons({ Btn("Remove rig", "Take the rig off this object", true, rc(LLSD().with("op", "remove"))) });
                     }
@@ -8204,11 +8258,11 @@ namespace
             const S32 stage = ro && ro->rig ? ro->rig->stage : -1;
             const S32 cur = rigStep(ro);
             auto rc = [](const LLSD& a) { return std::function<void()>([a]() { MGPhoneMeshLab::runCommand("mlab_rig", a); }); };
-            // inner: the five steps and the two tools you switch most
-            static const char* SN[5] = { "Markers", "Fit", "Bind", "Test", "Fix" };
-            for (S32 i = 0; i < 5; ++i)
-                A(sR.inner, i == 0 && stage < 0 ? "Start" : SN[i], std::to_string(i + 1), "rig", rc(LLSD().with("step", i)),
-                  i == 0 ? ro != nullptr : (i <= 2 ? stage >= 0 : stage >= 2), i == cur, false, "Step " + std::to_string(i + 1));
+            // inner: the six steps and the two tools you switch most
+            const auto steps = rigSteps(ro);
+            for (S32 i = 0; i < (S32)steps.size(); ++i)
+                A(sR.inner, steps[(size_t)i].name, std::to_string(i + 1), i == 5 ? "upload" : "rig", rc(LLSD().with("step", i)), steps[(size_t)i].open, i == cur, false,
+                  steps[(size_t)i].open ? std::string(steps[(size_t)i].tip) : steps[(size_t)i].why);
             A(sR.inner, "Joints", "J", "move", rc(LLSD().with("tool", (S32)RT_JOINT).with("posing", false)), stage >= 1, sRg.tool == RT_JOINT && !sRg.posing, false, RT_TIPS[RT_JOINT]);
             A(sR.inner, "Pose", "P", "eye", rc(LLSD().with("posing", !sRg.posing)), stage >= 2, sRg.posing, true, "Turn bones, the mesh bends (a preview)");
             // outer: what the step needs
@@ -9601,6 +9655,7 @@ namespace
         d["absGrid"] = sL.absGrid; d["xray"] = sL.xray; d["wireAll"] = sL.wire; d["floor"] = sL.floor; d["mirrorX"] = sL.mirrorX;
         d["uvScale"] = sL.uvScale; d["lodDiv"] = sL.lodDiv; d["project"] = sL.project;
         d["matView"] = sL.matView;
+        d["rigSimple"] = sRg.simple; d["rigUp"] = sRgUpMode;
         d["uvBg"] = sL.uvBg; d["uvImg"] = sL.uvImg; d["uvBgA"] = sL.uvBgA;
         d["ws"] = sWS;
         // the sculpt brush as left
@@ -9700,6 +9755,8 @@ namespace
         sFavs.clear();
         for (const LLSD& fv : llsd::inArray(d["favs"])) sFavs.insert(fv.asString());
         if (d.has("lodDiv")) sL.lodDiv = llclamp((F32)d["lodDiv"].asReal(), 1.5f, 10.f);
+        if (d.has("rigSimple")) sRg.simple = d["rigSimple"].asBoolean();
+        if (d.has("rigUp")) sRgUpMode = llclamp((S32)d["rigUp"].asInteger(), 0, (S32)UP_COUNT - 1);
         if (d.has("project") && !d["project"].asString().empty()) sL.project = d["project"].asString();
     }
 
@@ -19935,7 +19992,7 @@ namespace
         const bool sh = (mask & MASK_SHIFT) != 0;
         // Tab / 1-3 would leave the rig for edit mode (a mesh change then moves the weights): the steps instead
         if (key == KEY_TAB && !sh) { sL.hint = "Rig works on the whole object: Model (Ctrl+1) edits the mesh; the weights follow the edits."; changed(); return true; }
-        if (!sh && key >= '1' && key <= '5') { MGPhoneMeshLab::runCommand("mlab_rig", LLSD().with("step", (S32)(key - '1'))); return true; }
+        if (!sh && key >= '1' && key <= '6') { MGPhoneMeshLab::runCommand("mlab_rig", LLSD().with("step", (S32)(key - '1'))); return true; }
         if (key == 'N' && !sh) { MGPhoneMeshLab::runCommand("mlab_rig", LLSD().with("op", "next_marker")); return true; }
         if (key == KEY_ESCAPE)
         {
@@ -20119,21 +20176,25 @@ namespace
         }
     }
 
-    // ---- export: one rigged object as COLLADA for the uploader (rig space, skin, joint nodes)
-    bool rigModel(const Obj& o, MGRig::Model& out, std::string& err)
+    // ---- export: rigged objects as COLLADA for the uploader (rig space, skin, joint nodes). Several
+    // objects of one character make one linkset; level -1 is the High, 0..2 the LOD levels (weights
+    // carried from the High by the nearest surface), 3 the physics shape (not rigged)
+    bool rigModelOf(const std::vector<const Obj*>& mem, MGRig::Model& out, std::string& err, S32 level = -1, const std::string& suffix = std::string())
     {
-        if (!o.rig || o.rig->stage < 2) { err = "not_bound"; return false; }
-        const RigObj& r = *o.rig;
-        const MR::Skeleton& sk = rigSkel();
         out = MGRig::Model();
         out.format = "meshlab";
-        // the joints: SL's bones the skin needs and their parents, with the rig's places
+        if (mem.empty()) { err = "nothing to export"; return false; }
+        for (const Obj* o : mem) if (!o->rig || o->rig->stage < 2) { err = o->name + " is not bound"; return false; }
+        const MR::Skeleton& sk = rigSkel();
+        const RigObj& r0 = *rigBodyOf(mem[0])->rig;
+        // the joints: SL's bones the skins need and their parents, with the character's places
         std::set<S32> need;
-        for (const auto& n : r.skin.joints)
-        {
-            S32 b = sk.find(n);
-            while (b >= 0) { need.insert(b); b = sk.bones[(size_t)b].parent; }
-        }
+        for (const Obj* o : mem)
+            for (const auto& n : o->rig->skin.joints)
+            {
+                S32 b = sk.find(n);
+                while (b >= 0) { need.insert(b); b = sk.bones[(size_t)b].parent; }
+            }
         std::map<S32, S32> idx;
         for (S32 b : need)
         {
@@ -20141,8 +20202,8 @@ namespace
             if (B.volume) continue;
             MGRig::Joint j;
             j.name = B.name;
-            auto it = r.joints.find(B.name);
-            const V3 w = it != r.joints.end() ? it->second : B.world;
+            auto it = r0.joints.find(B.name);
+            const V3 w = it != r0.joints.end() ? it->second : B.world;
             j.bind = MGRig::Mat{ 1, 0, 0, w.x, 0, 1, 0, w.y, 0, 0, 1, w.z, 0, 0, 0, 1 };
             idx[b] = (S32)out.joints.size();
             out.joints.push_back(j);
@@ -20154,44 +20215,128 @@ namespace
             auto it = idx.find(p);
             j.parent = it != idx.end() ? it->second : -1;
         }
-        // the mesh: Mesh Lab's export (normals, UVs, slots), each vertex back to its point
-        const MM::Export ex = MM::buildExport(o.mesh, o.smooth, o.angle, sL.uvScale, o.uvMode);
-        std::map<std::array<S32, 3>, S32> pointAt;
-        for (size_t v = 0; v < o.mesh.p.size(); ++v)
-            pointAt[{ { ll_round(o.mesh.p[v].x * 1e5f), ll_round(o.mesh.p[v].y * 1e5f), ll_round(o.mesh.p[v].z * 1e5f) } }] = (S32)v;
-        const RigXf xf = rigXf(o, r);
-        MGRig::Mesh m;
-        m.name = o.name;
-        m.skinJoints = r.skin.joints;
-        for (const auto& ib : r.skin.invBind) m.skinInvBind.push_back(ib);
-        for (const auto& sub : ex.subs)
+        for (const Obj* op : mem)
         {
-            const S32 base = (S32)m.vertexCount();
-            const S32 matI = (S32)m.materials.size();
-            const std::string mn = matS(o.mat[llclamp(sub.mat, 0, MM::MAX_MATERIALS - 1)], "name");
-            m.materials.push_back((mn.empty() ? o.name + " face " : o.name + " " + mn + " ") + std::to_string(sub.mat + 1));
-            const size_t nv = sub.pos.size() / 3;
-            for (size_t v = 0; v < nv; ++v)
+            const Obj& o = *op;
+            const RigObj& r = *o.rig;
+            const RigXf xf = rigXf(o, r);
+            // the level's mesh and its weights (a LOD takes the High's from the nearest surface)
+            const Mesh* mesh = &o.mesh;
+            Mesh phys;
+            MR::Skin skin = r.skin;
+            if (level >= 0 && level <= 2)
             {
-                const V3 lp(sub.pos[v * 3], sub.pos[v * 3 + 1], sub.pos[v * 3 + 2]);
-                const V3 rp = rigTo(xf, lp);
-                const V3 rn = sub.nrm.size() >= v * 3 + 3 ? rigDirTo(xf, V3(sub.nrm[v * 3], sub.nrm[v * 3 + 1], sub.nrm[v * 3 + 2])) : V3(0.f, 0.f, 1.f);
-                m.pos.insert(m.pos.end(), { rp.x, rp.y, rp.z });
-                m.nrm.insert(m.nrm.end(), { rn.x, rn.y, rn.z });
-                if (sub.uv.size() >= v * 2 + 2) m.uv.insert(m.uv.end(), { sub.uv[v * 2], sub.uv[v * 2 + 1] });
-                auto pi = pointAt.find({ { ll_round(lp.x * 1e5f), ll_round(lp.y * 1e5f), ll_round(lp.z * 1e5f) } });
-                std::vector<std::pair<int, double>> w;
-                if (pi != pointAt.end() && (size_t)pi->second < r.skin.weights.size()) w = r.skin.weights[(size_t)pi->second];
-                m.weights.push_back(w);
+                mesh = &lodsOf(o).show[level].mesh;
+                if (mesh->p.size() != o.mesh.p.size() || topoSig(*mesh) != topoSig(o.mesh))
+                {
+                    std::vector<V3> lp;
+                    lp.reserve(mesh->p.size());
+                    for (const V3& p : mesh->p) lp.push_back(rigTo(xf, p));
+                    MR::transfer(rigPoints(o, r), MR::triangles(o.mesh), r.skin, lp, skin);
+                    MGCreatorWeights::limit(skin, 4, 0.01);
+                }
             }
-            for (size_t t = 0; t + 2 < sub.idx.size(); t += 3)
+            else if (level == 3) { phys = physMesh(o); mesh = &phys; }
+            const MM::Export ex = MM::buildExport(*mesh, level == 3 ? false : o.smooth, o.angle, sL.uvScale, o.uvMode);
+            std::map<std::array<S32, 3>, S32> pointAt;
+            for (size_t v = 0; v < mesh->p.size(); ++v)
+                pointAt[{ { ll_round(mesh->p[v].x * 1e5f), ll_round(mesh->p[v].y * 1e5f), ll_round(mesh->p[v].z * 1e5f) } }] = (S32)v;
+            MGRig::Mesh m;
+            m.name = o.name + suffix;
+            m.rigged = level != 3;
+            if (m.rigged)
             {
-                m.tris.push_back({ { base + (S32)sub.idx[t], base + (S32)sub.idx[t + 1], base + (S32)sub.idx[t + 2] } });
-                m.triMat.push_back(matI);
+                m.skinJoints = skin.joints;
+                for (const auto& ib : skin.invBind) m.skinInvBind.push_back(ib);
             }
+            for (const auto& sub : ex.subs)
+            {
+                const S32 base = (S32)m.vertexCount();
+                const S32 matI = (S32)m.materials.size();
+                const std::string mn = matS(o.mat[llclamp(sub.mat, 0, MM::MAX_MATERIALS - 1)], "name");
+                m.materials.push_back((mn.empty() ? o.name + " face " : o.name + " " + mn + " ") + std::to_string(sub.mat + 1));
+                const size_t nv = sub.pos.size() / 3;
+                for (size_t v = 0; v < nv; ++v)
+                {
+                    const V3 lp(sub.pos[v * 3], sub.pos[v * 3 + 1], sub.pos[v * 3 + 2]);
+                    const V3 rp = rigTo(xf, lp);
+                    const V3 rn = sub.nrm.size() >= v * 3 + 3 ? rigDirTo(xf, V3(sub.nrm[v * 3], sub.nrm[v * 3 + 1], sub.nrm[v * 3 + 2])) : V3(0.f, 0.f, 1.f);
+                    m.pos.insert(m.pos.end(), { rp.x, rp.y, rp.z });
+                    m.nrm.insert(m.nrm.end(), { rn.x, rn.y, rn.z });
+                    if (sub.uv.size() >= v * 2 + 2) m.uv.insert(m.uv.end(), { sub.uv[v * 2], sub.uv[v * 2 + 1] });
+                    std::vector<std::pair<int, double>> w;
+                    if (m.rigged)
+                    {
+                        auto pi = pointAt.find({ { ll_round(lp.x * 1e5f), ll_round(lp.y * 1e5f), ll_round(lp.z * 1e5f) } });
+                        if (pi != pointAt.end() && (size_t)pi->second < skin.weights.size()) w = skin.weights[(size_t)pi->second];
+                    }
+                    m.weights.push_back(w);
+                }
+                for (size_t t = 0; t + 2 < sub.idx.size(); t += 3)
+                {
+                    m.tris.push_back({ { base + (S32)sub.idx[t], base + (S32)sub.idx[t + 1], base + (S32)sub.idx[t + 2] } });
+                    m.triMat.push_back(matI);
+                }
+            }
+            if (m.uv.size() != m.vertexCount() * 2) m.uv.clear();
+            if (!m.tris.empty()) out.meshes.push_back(m);
         }
-        if (m.uv.size() != m.vertexCount() * 2) m.uv.clear();
-        out.meshes.push_back(m);
+        if (out.meshes.empty()) { err = "no faces to export"; return false; }
+        return true;
+    }
+    bool rigModel(const Obj& o, MGRig::Model& out, std::string& err) { return rigModelOf({ &o }, out, err); }
+
+    // the uploader's own file suffixes ("_LOD2"...; "" when one is switched off): Lowest, Low, Medium, physics
+    std::array<std::string, 4> uploadSuffixes()
+    {
+        auto suffix = [](const char* setting, const char* def)
+        {
+            std::string s = gSavedSettings.controlExists(setting) ? gSavedSettings.getString(setting) : std::string(def);
+            return s.empty() ? std::string() : "_" + s;
+        };
+        return { { suffix("FSMeshLowestLodSuffix", "LOD0"), suffix("FSMeshLowLodSuffix", "LOD1"), suffix("FSMeshMediumLodSuffix", "LOD2"), suffix("FSMeshPhysicsSuffix", "PHYS") } };
+    }
+    // one rigged upload file and its LOD / physics files next to it (Optimize's choices); extra: how many of those
+    bool rigWriteUpload(const std::vector<const Obj*>& mem, const std::string& path, std::string& err, S32& extra)
+    {
+        extra = 0;
+        MGRig::Model m;
+        if (!rigModelOf(mem, m, err) || !MGRig::writeDae(m, path, err)) return false;
+        const std::string stem = path.substr(0, path.size() - 4);
+        const auto fsuf = uploadSuffixes();
+        for (const auto& s : fsuf) if (!s.empty()) LLFile::remove(stem + s + ".dae");
+        std::string e;
+        if (lodFiles())
+            for (int L = 2; L >= 0; --L)
+            {
+                MGRig::Model lm;
+                if (!fsuf[L].empty() && rigModelOf(mem, lm, e, L, fsuf[L]) && MGRig::writeDae(lm, stem + fsuf[L] + ".dae", e)) ++extra;
+            }
+        if (physFile() && !fsuf[3].empty())
+        {
+            MGRig::Model pm;
+            if (rigModelOf(mem, pm, e, 3, fsuf[3]) && MGRig::writeDae(pm, stem + fsuf[3] + ".dae", e)) ++extra;
+        }
+        return true;
+    }
+    // a part worn apart (not rigged): a plain mesh file of its own, its LODs and physics with it
+    bool rigWriteStatic(const Obj& o, const std::string& path, S32& extra)
+    {
+        MM::DaeObject d;
+        d.name = o.name;
+        d.mesh = &o.mesh;
+        for (int k = 0; k < 4; ++k) d.rot[k] = o.rot.mQ[k];
+        d.smooth = o.smooth;
+        d.angle = o.angle;
+        d.uvMode = o.uvMode;
+        for (int i = 0; i < MM::MAX_MATERIALS; ++i)
+        {
+            const std::string n = matS(o.mat[i], "name");
+            d.matNames.push_back((n.empty() ? o.name + " face " : o.name + " " + n + " ") + std::to_string(i + 1));
+        }
+        const std::vector<MM::DaeObject> objs(1, d);
+        if (!writeFile(path, MM::writeDae(objs, sL.uvScale))) return false;
+        extra = writeLodFiles(path, objs, std::vector<const Obj*>(1, &o));
         return true;
     }
 
@@ -20212,24 +20357,138 @@ namespace
         return MR::check(ci);
     }
 
+    // the whole character's check: each object's own (named), and what holds them together
+    S32 sRgUpModeFwd();
+    std::vector<MR::Issue> rigCharIssues(Obj& body)
+    {
+        std::vector<MR::Issue> out;
+        const auto mem = rigMembers(body);
+        const bool many = mem.size() > 1;
+        S32 rigged = 0;
+        auto add = [&](const char* id, S32 level, const std::string& text, const std::string& fix)
+        {
+            MR::Issue i;
+            i.id = id;
+            i.level = level;
+            i.text = text;
+            i.fix = fix;
+            out.push_back(i);
+        };
+        for (const Obj* m : mem)
+        {
+            if (m->hidden) continue;
+            if (!m->rig || m->rig->stage < 2) { add("part_unbound", 2, m->name + " is not bound.", "Bind the body: its parts come with it"); continue; }
+            if (m->rig->role == ROLE_STATIC)
+            {
+                add("part_static", 0, m->name + " goes up apart as a plain mesh, worn on " + (m->rig->attach.empty() ? std::string("its attachment point") : m->rig->attach) + ".", "");
+                continue;
+            }
+            ++rigged;
+            for (auto i : rigIssues(*m)) { if (many) i.text = m->name + ": " + i.text; out.push_back(i); }
+        }
+        if (many && body.rig && body.rig->animesh && sRgUpModeFwd() != 0)
+            add("animesh_linkset", 1, "An Animesh is one linkset: its parts go up together.", "Upload: All together");
+        if (many && rigged > 1 && sRgUpModeFwd() == 0) add("one_linkset", 0, std::to_string(rigged) + " rigged objects go up as one linkset (one upload).", "");
+        return out;
+    }
+
+    // ---- the character's upload: all of it as one linkset, each part apart, or by upload group;
+    // parts worn apart go up as plain meshes. Several files go to the uploader one after another.
+    S32 sRgUpModeFwd() { return sRgUpMode; }
+
+    // what goes up and how: the files (written now) in the order they go to the uploader
+    bool rigCharacterFiles(Obj& body, S32 mode, std::vector<RigUp>& out, std::string& err)
+    {
+        out.clear();
+        std::vector<const Obj*> rigged, statics;
+        for (const Obj* m : rigMembers(body))
+        {
+            if (m->hidden || !m->rig) continue;
+            if (m->rig->stage < 2) { err = m->name + " is not bound yet: bind the body (its parts come with it)."; return false; }
+            (m->rig->role == ROLE_STATIC ? statics : rigged).push_back(m);
+        }
+        if (rigged.empty() && statics.empty()) { err = "Nothing to upload: show the character's objects."; return false; }
+        // the groups of rigged objects
+        std::vector<std::pair<std::string, std::vector<const Obj*>>> groups;
+        auto add = [&](const std::string& key, const Obj* m)
+        {
+            for (auto& g : groups) if (g.first == key) { g.second.push_back(m); return; }
+            groups.push_back({ key, std::vector<const Obj*>(1, m) });
+        };
+        const std::string bodyGroup = body.rig ? body.rig->group : std::string();
+        for (const Obj* m : rigged)
+        {
+            if (mode == UP_TOGETHER) add(body.name, m);
+            else if (mode == UP_APART) add(m->name, m);
+            else add(m->rig->group.empty() ? (bodyGroup.empty() ? body.name : bodyGroup) : m->rig->group, m);
+        }
+        const bool jp = body.rig && body.rig->keepProportions;
+        const std::string how = jp ? "Upload options: tick Include skin weight AND Include joint positions, then Calculate weights and fee."
+                                   : "Upload options: tick Include skin weight, then Calculate weights and fee.";
+        for (const auto& g : groups)
+        {
+            std::string name = cleanName(g.first);
+            if (name.empty()) name = "rigged";
+            RigUp u;
+            u.path = gDirUtilp->add(subDir("export"), name + "_rigged.dae");
+            u.label = g.first + (g.second.size() > 1 ? " (" + std::to_string(g.second.size()) + " parts, one linkset)" : std::string());
+            u.hint = how;
+            if (!rigWriteUpload(g.second, u.path, err, u.extra)) { err = "The rigged file for " + g.first + " could not be written (" + err + ")."; return false; }
+            out.push_back(u);
+        }
+        for (const Obj* m : statics)
+        {
+            std::string name = cleanName(m->name);
+            if (name.empty()) name = "part";
+            RigUp u;
+            u.rigged = false;
+            u.path = gDirUtilp->add(subDir("export"), name + ".dae");
+            u.label = m->name + " (not rigged)";
+            u.hint = "A plain mesh (no skin weights): once uploaded, wear it on " + (m->rig->attach.empty() ? std::string("its attachment point") : m->rig->attach) +
+                     " and move it into place on the worn character.";
+            if (!rigWriteStatic(*m, u.path, u.extra)) { err = "The file for " + m->name + " could not be written."; return false; }
+            out.push_back(u);
+        }
+        return true;
+    }
+    // the next file of the queue into the uploader
+    void rigUploadNext()
+    {
+        if (sRgUpAt >= sRgUpQ.size()) { sRgUpQ.clear(); sRgUpAt = 0; sL.hint = "Every part went to the uploader."; changed(); return; }
+        LLFloaterModelPreview* fmp = (LLFloaterModelPreview*)LLFloaterReg::getInstance("upload_model");
+        if (!fmp) { sL.hint = "The mesh uploader could not be opened."; changed(); return; }
+        if (fmp->isModelLoading()) { sL.hint = "The uploader is busy: try again in a moment."; changed(); return; }
+        const RigUp u = sRgUpQ[sRgUpAt++];
+        LLFloaterReg::showInstance("upload_model");
+        if (u.extra > 0) fmp->loadModelWithLodFiles(u.path);
+        else fmp->loadModel(LLModel::LOD_HIGH, u.path);
+        std::string h = sRgUpQ.size() > 1 ? llformat("Upload %d of %d: ", (S32)sRgUpAt, (S32)sRgUpQ.size()) + u.label + ". " : std::string();
+        h += "In the uploader: " + u.hint;
+        if (u.extra > 0) h += llformat(" It got your LODs / physics (%d file%s).", u.extra, u.extra == 1 ? "" : "s");
+        if (sRgUpAt < sRgUpQ.size()) h += " After it, Next part loads " + sRgUpQ[sRgUpAt].label + ".";
+        else if (sRgUpQ.size() > 1) h += " That is the last one.";
+        sL.hint = h;
+        changed();
+    }
     void rigExport(Obj& o, bool upload)
     {
-        MGRig::Model m;
+        Obj* body = rigBodyOf(&o);
+        std::vector<RigUp> q;
         std::string err;
-        if (!rigModel(o, m, err)) { sL.hint = "Bind the object first (Rig: Bind)."; changed(); return; }
-        std::string name = cleanName(o.name);
-        if (name.empty()) name = "rigged";
-        const std::string path = gDirUtilp->add(subDir("export"), name + "_rigged.dae");
-        if (!MGRig::writeDae(m, path, err)) { sL.hint = "The rigged file could not be written (" + err + ")."; changed(); return; }
-        if (!upload) { sL.hint = "Saved " + path + " (rigged COLLADA for the uploader)."; changed(); return; }
-        LLFloaterModelPreview* fmp = (LLFloaterModelPreview*)LLFloaterReg::getInstance("upload_model");
-        if (!fmp) { sL.hint = "The mesh uploader could not be opened."; return; }
-        if (fmp->isModelLoading()) { sL.hint = "The uploader is busy: try again in a moment."; return; }
-        LLFloaterReg::showInstance("upload_model");
-        fmp->loadModel(LLModel::LOD_HIGH, path);
-        sL.hint = o.rig->keepProportions ? "In the uploader, Upload options: tick Include skin weight AND Include joint positions, then Calculate weights and fee."
-                                         : "In the uploader, Upload options: tick Include skin weight, then Calculate weights and fee.";
-        changed();
+        // a lone object (no parts) is its own character: one file
+        const S32 mode = rigPartsOf(*body).empty() ? UP_TOGETHER : sRgUpMode;
+        if (!rigCharacterFiles(*body, mode, q, err)) { sL.hint = err; changed(); return; }
+        if (!upload)
+        {
+            std::string names;
+            for (const auto& u : q) names += (names.empty() ? "" : ", ") + gDirUtilp->getBaseFileName(u.path, false);
+            sL.hint = "Saved in " + subDir("export") + ": " + names + " (with their LOD / physics files, when Optimize makes them).";
+            changed();
+            return;
+        }
+        sRgUpQ = q;
+        sRgUpAt = 0;
+        rigUploadNext();
     }
 
     // ---- the state the page and the panels read
@@ -20271,8 +20530,30 @@ namespace
         LLSD roles = LLSD::emptyArray();
         for (S32 i = ROLE_SKIN; i < ROLE_COUNT; ++i) roles.append(LLSD().with("id", ROLE_IDS[i]).with("name", ROLE_NAMES[i]).with("tip", ROLE_TIPS[i]));
         s["roles"] = roles;
+        // the upload: its way and the files still waiting for the uploader
+        s["upMode"] = sRgUpMode;
+        LLSD ups = LLSD::emptyArray();
+        for (S32 i = 0; i < UP_COUNT; ++i) ups.append(LLSD().with("name", UP_NAMES[i]).with("tip", UP_TIPS[i]));
+        s["upModes"] = ups;
+        LLSD wait = LLSD::emptyArray();
+        for (size_t i = sRgUpAt; i < sRgUpQ.size(); ++i) wait.append(sRgUpQ[i].label);
+        s["upQueue"] = wait;
+        s["upDone"] = (S32)sRgUpAt;
+        s["upTotal"] = (S32)sRgUpQ.size();
         const Obj* o = activeObj();
         if (o) s["roleGuess"] = ROLE_IDS[rigRoleGuess(o->name)];
+        // the steps in plain words (why a closed one is closed), the summary line, Simple / All tools
+        s["simple"] = sRg.simple;
+        LLSD steps = LLSD::emptyArray();
+        for (const auto& si : rigSteps(o)) steps.append(LLSD().with("name", si.name).with("tip", si.tip).with("done", si.done).with("open", si.open).with("why", si.why));
+        s["steps"] = steps;
+        s["summary"] = rigSummary(o);
+        if (const Obj* wb = rigBodyOf(o))
+            if (wb->rig)
+            {
+                const RigObj& br = *wb->rig;
+                s["wear"] = br.animesh ? "animesh" : (br.fitted && !(br.body == MR::BODY_HUMANOID && br.keepProportions) ? "avatar" : (!br.fitted && br.keepProportions ? "character" : "custom"));
+            }
         if (!o || !o->rig) { s["has"] = false; return s; }
         const RigObj& r = *o->rig;
         const Obj* bo = rigBodyOf(o);
@@ -20342,16 +20623,17 @@ namespace
             LLSD bones = LLSD::emptyArray();
             for (size_t j = 0; j < r.skin.joints.size(); ++j) bones.append(LLSD().with("name", r.skin.joints[j]).with("points", cnt[j]));
             s["bones"] = bones;
-            // the check, made again only when the rig or the mesh changed
-            static const RigObj* cR = nullptr;
-            static U32 cV = 0;
+            // the check (the whole character's), made again only when a rig, a mesh or the upload way changed
+            static U64 cSig = 0;
             static LLSD cIssues;
-            if (cR != &r || cV != o->ver)
+            Obj& cb = *const_cast<Obj*>(bo);
+            U64 sig = 1469598103934665603ULL ^ (U64)sRgUpMode;
+            for (const Obj* m : rigMembers(cb)) { sig = (sig ^ (U64)(uintptr_t)m->rig.get()) * 1099511628211ULL; sig = (sig ^ m->ver ^ ((U64)m->hidden << 40)) * 1099511628211ULL; }
+            if (sig != cSig)
             {
-                cR = &r;
-                cV = o->ver;
+                cSig = sig;
                 cIssues = LLSD::emptyArray();
-                for (const auto& i : rigIssues(*o)) cIssues.append(LLSD().with("id", i.id).with("level", i.level).with("text", i.text).with("fix", i.fix));
+                for (const auto& i : rigCharIssues(cb)) cIssues.append(LLSD().with("id", i.id).with("level", i.level).with("text", i.text).with("fix", i.fix));
             }
             s["issues"] = cIssues;
         }
@@ -20396,8 +20678,24 @@ namespace
             if (st == 2) return rigCmd(LLSD().with("op", "bind"));
             if (st == 3) return rigCmd(LLSD().with("op", "test").with("on", !sRg.test));
             if (st == 4) return rigCmd(LLSD().with("tool", (S32)RT_PAINT).with("posing", false));
+            if (st == 5)
+            {
+                // Upload: the check first, its first error said plainly
+                if (stage < 2) return fail("bind first (Skin): there is nothing to upload yet");
+                for (const auto& i : rigCharIssues(*so)) if (i.level >= 2) return fail(i.text + (i.fix.empty() ? std::string() : " (" + i.fix + ")"));
+                return rigCmd(LLSD().with("op", "upload"));
+            }
         }
+        if (a.has("simple")) sRg.simple = a["simple"].asBoolean();
         if (a.has("bodyNext")) { const S32 b = a["bodyNext"].isString() ? MR::bodyFromId(a["bodyNext"].asString()) : (S32)a["bodyNext"].asInteger(); if (b >= 0) sRg.body = llclamp(b, 0, (S32)MR::BODY_COUNT - 1); }
+        if (a.has("upMode"))
+        {
+            S32 m = -1;
+            if (a["upMode"].isString()) { const std::string v = a["upMode"].asString(); m = v == "together" ? 0 : (v == "apart" ? 1 : (v == "groups" ? 2 : -1)); }
+            else m = (S32)a["upMode"].asInteger();
+            if (m < 0 || m >= UP_COUNT) return fail("upMode: together apart groups");
+            sRgUpMode = m;
+        }
         if (a.has("op") && a["op"].asString().compare(0, 4, "map_") == 0)
         {
             LLSD mr = mapCmd(a["op"].asString(), a);
@@ -20667,6 +20965,60 @@ namespace
                 r->joints[b] = MR::toRig(r->frame, a["scene"].asBoolean() ? aiPointLocal(*so, a["pos"]) : llsdV3(a["pos"]));
                 if (r->stage >= 2) MR::setBinds(r->skin, rigSkel(), r->joints);
             }
+            else if (op == "wear")
+            {
+                // who wears it, in plain words: the options (and conversions, once bound) that it means
+                const std::string w = a["who"].asString();
+                if (w != "avatar" && w != "character" && w != "animesh") return fail("who: avatar character animesh");
+                const RigObj& br = *so->rig;   // read only: each change below makes its own copy
+                const bool bound = br.stage >= 2;
+                if (w == "animesh")
+                {
+                    pushUndo();
+                    rigEdit(*so)->animesh = true;
+                    sL.hint = "An Animesh: an object that moves by itself (a pet, an NPC). It goes up as one linkset with joint positions.";
+                }
+                else if (w == "avatar")
+                {
+                    // any avatar's shape: on the collision volumes, in Second Life's proportions
+                    if (so->rig->animesh) { pushUndo(); rigEdit(*so)->animesh = false; }
+                    if (!bound)
+                    {
+                        pushUndo();
+                        RigObj* r = rigEdit(*so);
+                        r->fitted = true;
+                        if (r->body == MR::BODY_HUMANOID) r->keepProportions = false;
+                        sL.hint = "For any avatar: Bind makes it fitted mesh in Second Life's proportions, so the shape sliders fit it to the wearer.";
+                    }
+                    else
+                    {
+                        if (!so->rig->fitted) { const LLSD x = rigExtra("to_fitted", *so, a); if (x.has("ok") && !x["ok"].asBoolean()) return x; }
+                        if (so->rig->body == MR::BODY_HUMANOID && so->rig->keepProportions) { const LLSD x = rigExtra("to_sl_shape", *so, a); if (x.has("ok") && !x["ok"].asBoolean()) return x; }
+                        sL.hint = "For any avatar: fitted mesh in Second Life's proportions, the shape sliders fit it to the wearer.";
+                    }
+                }
+                else
+                {
+                    // a character of its own: its proportions kept (joint positions), on the bones only
+                    if (so->rig->animesh) { pushUndo(); rigEdit(*so)->animesh = false; }
+                    if (!bound)
+                    {
+                        pushUndo();
+                        RigObj* r = rigEdit(*so);
+                        r->fitted = false;
+                        r->keepProportions = true;
+                        sL.hint = "A character of its own: the avatar becomes it, with its own proportions (Include joint positions at upload).";
+                    }
+                    else
+                    {
+                        if (so->rig->fitted) { const LLSD x = rigExtra("from_fitted", *so, a); if (x.has("ok") && !x["ok"].asBoolean()) return x; }
+                        sL.hint = so->rig->keepProportions ? std::string("A character of its own: the avatar becomes it, with its own proportions (Include joint positions at upload).")
+                                                           : std::string("It is on the bones only now, in Second Life's proportions (To Second Life's shape changed them): Undo brings its own back.");
+                    }
+                }
+                sL.dirty = true;
+            }
+            else if (op == "check") { res["issues"] = rigLLSD()["issues"]; }
             else if (o->rig->stage < 2) return fail("bind first");
             else if (op == "smooth" || op == "fill" || op == "limit" || op == "prune" || op == "mirror" || op == "normalize")
             {
@@ -20693,7 +21045,7 @@ namespace
             }
             else if (op == "export") rigExport(*o, false);
             else if (op == "upload") rigExport(*o, true);
-            else if (op == "check") { res["issues"] = rigLLSD()["issues"]; }
+            else if (op == "upload_next") { if (sRgUpQ.empty()) return fail("nothing waiting: Upload first"); rigUploadNext(); }
             else if (op == "copy_body" || op == "copy_devkit" || op == "export_gltf" || op == "try_on")
             {
                 // the object's own weights (a part painted from a devkit keeps them)
@@ -20859,10 +21211,52 @@ namespace
         const RigObj& r = *o->rig;
         if (r.stage == 0) return sRg.tool == RT_JOINT ? 1 : 0;
         if (r.stage == 1) return sRg.tool == RT_MARKER ? 0 : (sRg.tool == RT_JOINT ? 1 : 2);
+        if (sRgUpAt < sRgUpQ.size()) return 5;
         if (sRg.test) return 3;
         if (sRg.tool >= RT_PAINT) return 4;
         if (sRg.tool == RT_MARKER) return 0;
         return sRg.posing ? 3 : 1;
+    }
+    std::vector<RigStepInfo> rigSteps(const Obj* o)
+    {
+        static const char* SN[6] = { "What is it", "Skeleton", "Skin", "Try it", "Fix", "Upload" };
+        static const char* ST[6] = { "What it is and where its joints are: drag the markers onto them (1)", "Second Life's skeleton fitted to the markers; move joints by hand (2)",
+                                     "Automatic weights: the mesh follows the bones, its parts with it (3)", "Your avatar moves it: pick a motion (4, T)",
+                                     "Weight brushes where it bends badly: Paint, Erase, Smooth (5)", "Check it, then the uploader, part after part (6)" };
+        const Obj* b = rigBodyOf(o);
+        const S32 stage = b && b->rig ? b->rig->stage : -1;
+        std::vector<RigStepInfo> v(6);
+        for (S32 i = 0; i < 6; ++i)
+        {
+            RigStepInfo& s = v[(size_t)i];
+            s.name = (i == 0 && stage < 0) ? "Start" : SN[i];
+            s.tip = ST[i];
+            s.done = (i <= 1 && stage >= 1) || (i == 2 && stage >= 2);
+            s.open = i == 0 ? o != nullptr : (i <= 2 ? stage >= 0 : stage >= 2);
+            if (!s.open) s.why = i == 0 ? "Select the object first (click it)" : (i <= 2 ? "Start first (What is it)" : "Bind first (Skin)");
+            if (i == 2 && sRg.job) { s.open = false; s.why = "Binding now"; }
+        }
+        return v;
+    }
+    // one line: what the rig is, as it stands
+    std::string rigSummary(const Obj* o)
+    {
+        const Obj* b = rigBodyOf(o);
+        if (!b || !b->rig) return std::string();
+        const RigObj& r = *b->rig;
+        std::string s = MR::bodyDef(r.body).name;
+        const size_t parts = rigPartsOf(*b).size();
+        if (parts) s += " + " + std::to_string(parts) + (parts == 1 ? " part" : " parts");
+        if (r.stage >= 2)
+        {
+            std::set<std::string> bones;
+            for (const Obj* m : rigMembers(*const_cast<Obj*>(b))) if (m->rig) for (const auto& n : m->rig->skin.joints) bones.insert(n);
+            s += ", " + std::to_string(bones.size()) + " bones";
+        }
+        else s += r.stage == 1 ? ", skeleton fitted" : ", markers";
+        s += r.animesh ? ", Animesh" : (r.fitted ? ", fitted mesh" : ", on the bones");
+        if (r.body == MR::BODY_HUMANOID) s += r.keepProportions ? ", its own proportions" : ", Second Life's shape";
+        return s;
     }
     std::vector<std::string> rigAnimList() { std::vector<std::string> v; for (const auto& a : rigAnims()) v.push_back(a.name); return v; }
     std::string rigCrumb()
@@ -22054,11 +22448,15 @@ namespace
         }
         if (op == "try_on")
         {
+            // the whole character (its rigged parts) on your avatar
+            Obj* body = rigBodyOf(&o);
+            std::vector<const Obj*> mem;
+            for (const Obj* m2 : rigMembers(*body)) if (!m2->hidden && m2->rig && m2->rig->stage >= 2 && m2->rig->role != ROLE_STATIC) mem.push_back(m2);
             MGRig::Model m;
-            std::string err, name = cleanName(o.name);
+            std::string err, name = cleanName(body->name);
             if (name.empty()) name = "rigged";
             const std::string path = gDirUtilp->add(subDir("export"), name + "_rigged.dae");
-            if (!rigModel(o, m, err) || !MGRig::writeDae(m, path, err)) return fail("the rigged file could not be written (" + err + ")");
+            if (!rigModelOf(mem, m, err) || !MGRig::writeDae(m, path, err)) return fail("the rigged file could not be written (" + err + ")");
             const LLSD r = MGPhoneCreator::openFile(path);
             if (r.has("ok") && !r["ok"].asBoolean()) return fail("Creator Lab could not open it (" + r["error"].asString() + ")");
             sL.hint = "Open Creator Lab on MG Phone: " + name + "_rigged.dae is loaded there to wear, fit and drape on your avatar.";
