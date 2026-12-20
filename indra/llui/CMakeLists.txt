@@ -174,6 +174,7 @@ set(llui_HEADER_FILES
     lllocalcliprect.h
     llmenubutton.h
     llmenugl.h
+    llmenumega.h
     llmodaldialog.h
     llmultifloater.h 
     llmultisliderctrl.h

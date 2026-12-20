@@ -29,6 +29,7 @@
 #if LL_WINDOWS && !LL_MESA_HEADLESS
 
 #include "llwindowwin32.h"
+#include "mgwindowframe.h" // <MG/>
 
 // LLWindow library includes
 #include "llgamecontrol.h"
@@ -1957,6 +1958,7 @@ void LLWindowWin32::recreateWindow(RECT window_rect, DWORD dw_ex_style, DWORD dw
     mhDC = pair.second;
 
     sWindowHandleForMessageBox = mWindowHandle;
+    MGWindowFrame::setNativeWindow(mWindowHandle); // <MG/>
 }
 
 void* LLWindowWin32::createSharedContext()
@@ -2491,6 +2493,62 @@ LRESULT CALLBACK LLWindowWin32::mainWindowProc(HWND h_wnd, UINT u_msg, WPARAM w_
             RECT    update_rect;
             S32     update_width;
             S32     update_height;
+
+        // <MG> no system title bar: the whole window is client area; a maximized window
+        // hangs over the screen edge by its frame, so keep the client inside the screen
+        case WM_NCCALCSIZE:
+        {
+            if (w_param == TRUE && MGWindowFrame::isEnabled() && !window_imp->mFullscreen)
+            {
+                if (IsZoomed(h_wnd))
+                {
+                    NCCALCSIZE_PARAMS* params = (NCCALCSIZE_PARAMS*)l_param;
+                    const int frame_x = GetSystemMetrics(SM_CXFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+                    const int frame_y = GetSystemMetrics(SM_CYFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+                    params->rgrc[0].left += frame_x;
+                    params->rgrc[0].right -= frame_x;
+                    params->rgrc[0].top += frame_y;
+                    params->rgrc[0].bottom -= frame_y;
+                }
+                return 0;
+            }
+            break;
+        }
+
+        // <MG> edges resize, the viewer's drag areas move the window, the rest is ours
+        case WM_NCHITTEST:
+        {
+            if (MGWindowFrame::isEnabled() && !window_imp->mFullscreen)
+            {
+                POINT pt = { (S16)LOWORD(l_param), (S16)HIWORD(l_param) };
+                ScreenToClient(h_wnd, &pt);
+                RECT client;
+                GetClientRect(h_wnd, &client);
+                if (!IsZoomed(h_wnd))
+                {
+                    const int edge = 6;
+                    const bool left = pt.x < edge;
+                    const bool right = pt.x >= client.right - edge;
+                    const bool top = pt.y < edge;
+                    const bool bottom = pt.y >= client.bottom - edge;
+                    if (top && left) return HTTOPLEFT;
+                    if (top && right) return HTTOPRIGHT;
+                    if (bottom && left) return HTBOTTOMLEFT;
+                    if (bottom && right) return HTBOTTOMRIGHT;
+                    if (top) return HTTOP;
+                    if (bottom) return HTBOTTOM;
+                    if (left) return HTLEFT;
+                    if (right) return HTRIGHT;
+                }
+                if (MGWindowFrame::isDragPoint(pt.x, client.bottom - 1 - pt.y))
+                {
+                    return HTCAPTION;
+                }
+                return HTCLIENT;
+            }
+            break;
+        }
+        // </MG>
 
         case WM_TIMER:
         {
@@ -3729,7 +3787,7 @@ LRESULT CALLBACK LLWindowWin32::mainWindowProc(HWND h_wnd, UINT u_msg, WPARAM w_
         break;
 
         //list of messages we get often that we don't care to log about
-        case WM_NCHITTEST:
+        // <MG> WM_NCHITTEST is handled above
         case WM_NCMOUSEMOVE:
         case WM_NCMOUSELEAVE:
         case WM_MOVING:

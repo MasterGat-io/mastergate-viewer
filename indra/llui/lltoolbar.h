@@ -34,6 +34,7 @@
 #include "lluictrl.h"
 #include "llcommandmanager.h"
 #include "llassettype.h"
+#include <set> // <MG/>
 
 class LLToolBar;
 class LLToolBarButton;
@@ -262,6 +263,17 @@ public:
 
         Optional<S32>                           max_rows;       // <FS:Ansariel> FIRE-5137: Fix fixed size button layout
 
+        // <MG> Skins can split the buttons into groups with a thin line between them (group_breaks: the
+        // commands that start a group, comma separated; group_gap: the room each line takes) and give some
+        // commands a bigger filled look with their label (accent_commands, drawn with button_accent).
+        Optional<std::string>                   group_breaks,
+                                                accent_commands;
+        Optional<S32>                           group_gap,
+                                                group_line_length;
+        Optional<LLUIColor>                     group_line_color;
+        Optional<LLToolBarButton::Params>       button_accent;
+        // </MG>
+
         Params();
     };
 
@@ -390,6 +402,16 @@ private:
     std::string                     mButtonTooltipSuffix;
 
     LLIconCtrl*                     mCaretIcon;
+
+    // <MG> button groups and accent buttons (see Params)
+    std::set<std::string>           mGroupBreaks,
+                                    mAccentCommands;
+    S32                             mGroupGap;
+    S32                             mGroupLineLength;
+    LLUIColor                       mGroupLineColor;
+    LLToolBarButton::Params         mAccentButtonParams;
+    std::vector<LLRect>             mGroupLines;    // in button panel coordinates
+    // </MG>
 
 // <FS:Zi> Layout and alignment helper functions and member variables
 

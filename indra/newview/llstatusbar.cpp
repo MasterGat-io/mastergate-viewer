@@ -28,6 +28,17 @@
 #include "llviewerprecompiledheaders.h"
 
 #include "llstatusbar.h"
+#include "lllayoutstack.h" // <MG/>
+#include "llagentdata.h" // <MG/>
+#include "llavataractions.h" // <MG/>
+#include "llfloaternotificationstabbed.h" // <MG/>
+#include "llsyswellwindow.h" // <MG/>
+#include "llwindow.h" // <MG/>
+#include "mgwindowframe.h" // <MG/>
+
+// <MG> own title bar (defined below)
+void mg_setup_own_title_bar(LLStatusBar* bar);
+void mg_update_own_title_bar(LLStatusBar* bar);
 
 // viewer includes
 #include "llagent.h"
@@ -559,8 +570,145 @@ bool LLStatusBar::postBuild()
     mClockFormat = gSavedSettings.getString("FSStatusBarTimeFormat");
     // </FS:Zi>
 
+    // <MG> bell and avatar pill
+    mMgBell = findChild<LLButton>("mg_bell");
+    mMgBellDot = findChildView("mg_bell_dot");
+    mMgAvatarPill = findChild<LLButton>("mg_avatar_pill");
+    mMgAvatarInitial = findChild<LLTextBox>("mg_avatar_initial");
+    if (mMgBell)
+    {
+        mMgBell->setCommitCallback([](LLUICtrl*, const LLSD&) { LLFloaterReg::toggleInstanceOrBringToFront("notification_well_window"); });
+    }
+    if (mMgAvatarPill)
+    {
+        mMgAvatarPill->setCommitCallback([](LLUICtrl*, const LLSD&) { LLAvatarActions::showProfile(gAgent.getID()); });
+    }
+    mg_setup_own_title_bar(this);
+    // </MG>
+
     return true;
 }
+
+// <MG> own title bar: in skins with window buttons the system title bar goes away, the
+// window buttons sit at the right end of the top row, and the empty parts of that row
+// move the window. The state lives here: there is one status bar.
+namespace
+{
+    struct MgOwnFrame
+    {
+        bool on = false;
+        bool maximized = false;
+        LLButton* max_btn = nullptr;
+        LLView* fillers[2] = { nullptr, nullptr };
+        bool fillers_looked = false;
+        std::vector<LLRect> rects;
+    };
+    MgOwnFrame sMgFrame;
+
+    // narrow windows: what the top row leaves out, in this order: the time and media group,
+    // the wallet, the location field, the navigation buttons
+    struct MgRowFit
+    {
+        int level = 0;
+        bool shown = true; // false in mouselook
+        bool looked = false;
+        LLView* location = nullptr;
+        LLView* nav_buttons = nullptr;
+        S32 location_w = 0;
+        S32 nav_w = 0;
+    };
+    MgRowFit sMgFit;
+}
+
+void mg_setup_own_title_bar(LLStatusBar* bar)
+{
+    LLButton* min_btn = bar->findChild<LLButton>("mg_win_min");
+    LLButton* max_btn = bar->findChild<LLButton>("mg_win_max");
+    LLButton* close_btn = bar->findChild<LLButton>("mg_win_close");
+    if (!min_btn || !max_btn || !close_btn)
+    {
+        return;
+    }
+    const bool on = MGWindowFrame::isSupported() && gSavedSettings.getBOOL("MGNeoOwnTitleBar")
+                    && !gSavedSettings.getBOOL("FullScreen");
+    if (!on)
+    {
+        // no window buttons: the bell and the profile pill take their place
+        const S32 room = bar->getRect().getWidth() - min_btn->getRect().mLeft;
+        for (LLButton* btn : { min_btn, max_btn, close_btn })
+        {
+            btn->setVisible(false);
+        }
+        for (const char* name : { "mg_bell", "mg_bell_dot", "mg_avatar_pill", "mg_avatar_dot", "mg_avatar_initial" })
+        {
+            if (LLView* view = bar->findChildView(name))
+            {
+                view->translate(room + 4, 0);
+            }
+        }
+        return;
+    }
+    min_btn->setCommitCallback([](LLUICtrl*, const LLSD&) { gViewerWindow->getWindow()->minimize(); });
+    max_btn->setCommitCallback([](LLUICtrl*, const LLSD&)
+        {
+            LLWindow* window = gViewerWindow->getWindow();
+            if (window->getMaximized())
+            {
+                window->restore();
+            }
+            else
+            {
+                window->maximize();
+            }
+        });
+    close_btn->setCommitCallback([](LLUICtrl*, const LLSD&) { MGWindowFrame::requestClose(); });
+    sMgFrame.on = true;
+    sMgFrame.max_btn = max_btn;
+    MGWindowFrame::setEnabled(true);
+}
+
+void mg_update_own_title_bar(LLStatusBar* bar)
+{
+    if (!sMgFrame.on)
+    {
+        return;
+    }
+    const bool maximized = gViewerWindow->getWindow()->getMaximized();
+    if (sMgFrame.max_btn && maximized != sMgFrame.maximized)
+    {
+        sMgFrame.maximized = maximized;
+        sMgFrame.max_btn->setImageOverlay(maximized ? "MG_Neo_Win_Restore" : "MG_Neo_Win_Max");
+        sMgFrame.max_btn->setToolTip(maximized ? bar->getString("mg_restore_down") : bar->getString("mg_maximize"));
+    }
+    if (!sMgFrame.fillers_looked)
+    {
+        sMgFrame.fillers_looked = true;
+        LLView* root = LLUI::getInstance()->getRootView();
+        sMgFrame.fillers[0] = root->findChildView("mg_left_filler");
+        sMgFrame.fillers[1] = root->findChildView("mg_right_filler");
+    }
+    // the empty parts of the top row, in window pixels
+    const LLVector2 scale = LLUI::getScaleFactor();
+    std::vector<LLRect> rects;
+    for (LLView* filler : sMgFrame.fillers)
+    {
+        if (filler && filler->isInVisibleChain())
+        {
+            const LLRect r = filler->calcScreenRect();
+            if (r.getWidth() > 0)
+            {
+                rects.emplace_back(ll_round(r.mLeft * scale.mV[VX]), ll_round(r.mTop * scale.mV[VY]),
+                                   ll_round(r.mRight * scale.mV[VX]), ll_round(r.mBottom * scale.mV[VY]));
+            }
+        }
+    }
+    if (rects != sMgFrame.rects)
+    {
+        sMgFrame.rects = rects;
+        MGWindowFrame::setDragRects(rects);
+    }
+}
+// </MG>
 
 // <FS:Zi> FIRE-20390, FIRE-4269 - Option for 12/24 hour clock and seconds display
 void LLStatusBar::updateClockDisplay()
@@ -584,6 +732,47 @@ void LLStatusBar::updateClockDisplay()
     mTextTime->setToolTip (dtStr);
 }
 // </FS:Zi>
+
+// <MG> bell dot and avatar pill, about once a second
+void LLStatusBar::updateMgCluster()
+{
+    if (mMgBellDot)
+    {
+        bool empty = true;
+        if (!gSavedSettings.getBOOL("FSInternalLegacyNotificationWell"))
+        {
+            if (LLFloaterNotificationsTabbed* well = LLFloaterNotificationsTabbed::getInstance())
+            {
+                empty = well->isWindowEmpty();
+            }
+        }
+        else if (LLNotificationWellWindow* well = LLNotificationWellWindow::getInstance())
+        {
+            empty = well->isWindowEmpty();
+        }
+        mMgBellDot->setVisible(!empty);
+    }
+
+    if (mMgAvatarPill && !gAgentUsername.empty() && mMgAvatarName != gAgentUsername)
+    {
+        mMgAvatarName = gAgentUsername;
+        std::string label = gAgentUsername;
+        LLStringUtil::replaceChar(label, '.', ' ');
+        if (label.size() > 12)
+        {
+            label = label.substr(0, 11) + "...";
+        }
+        mMgAvatarPill->setLabel(label);
+        mMgAvatarPill->setToolTip(gAgentUsername);
+        if (mMgAvatarInitial)
+        {
+            std::string initial = gAgentUsername.substr(0, 1);
+            LLStringUtil::toUpper(initial);
+            mMgAvatarInitial->setText(initial);
+        }
+    }
+}
+// </MG>
 
 // Per-frame updates of visibility
 void LLStatusBar::refresh()
@@ -754,6 +943,136 @@ void LLStatusBar::refresh()
         updateParcelPanel();
     }
 
+    // <MG> skins whose navigation bar shares the menu row keep room there for the menus and for our items
+    if (!mMgSpacersLooked)
+    {
+        mMgSpacersLooked = true;
+        LLView* root = LLUI::getInstance()->getRootView();
+        mMgMenuSpacer = root->findChild<LLLayoutPanel>("mg_menu_spacer");
+        mMgStatusSpacer = root->findChild<LLLayoutPanel>("mg_status_spacer");
+    }
+    if (mMgMenuSpacer && mMgMenuSpacer->getRect().getWidth() != MENU_RIGHT + 12)
+    {
+        mMgMenuSpacer->setTargetDim(MENU_RIGHT + 12);
+    }
+    mg_update_own_title_bar(this); // <MG/>
+    if (mMgBell && mMgMenuSpacer)
+    {
+        if (!sMgFit.looked)
+        {
+            sMgFit.looked = true;
+            LLView* root = LLUI::getInstance()->getRootView();
+            sMgFit.location = root->findChildView("location_bar_visibility_panel");
+            sMgFit.nav_buttons = root->findChildView("navigation_buttons_visibility_panel");
+            if (LLLayoutPanel* panel = dynamic_cast<LLLayoutPanel*>(sMgFit.location))
+            {
+                sMgFit.location_w = panel->getRelevantMinDim();
+            }
+            if (sMgFit.nav_buttons)
+            {
+                sMgFit.nav_w = sMgFit.nav_buttons->getRect().getWidth();
+            }
+        }
+        static LLCachedControl<bool> show_balance(gSavedSettings, "FSShowCurrencyBalanceInStatusbar");
+        static LLCachedControl<bool> show_net_stats(gSavedSettings, "ShowNetStats");
+        const S32 bar_w = getRect().getWidth();
+        const S32 steps[4] = {
+            mTimeMediaPanel->getRect().getWidth() + 6 + (show_net_stats ? SIM_STAT_WIDTH * 2 + 8 : 0),
+            show_balance ? mBalancePanel->getRect().getWidth() + 6 : 0,
+            sMgFit.location_w,
+            sMgFit.nav_w };
+        // menus, the two drag gaps, the bell and everything right of it, the search field
+        S32 need = MENU_RIGHT + 12 + 28 + 56 + 10 + (bar_w - mMgBell->getRect().mLeft + 8)
+                   + (mSearchPanel->getVisible() ? mSearchPanel->getRect().getWidth() : 0);
+        for (S32 step : steps)
+        {
+            need += step;
+        }
+        int level = 0;
+        while (level < 4 && need > bar_w)
+        {
+            need -= steps[level++];
+        }
+        if (level != sMgFit.level)
+        {
+            sMgFit.level = level;
+            setVisibleForMouselook(sMgFit.shown);
+            if (sMgFit.location)
+            {
+                sMgFit.location->setVisible(level < 3);
+            }
+            if (sMgFit.nav_buttons)
+            {
+                sMgFit.nav_buttons->setVisible(level < 4);
+            }
+        }
+    }
+    if (mMgBell)
+    {
+        // here the wallet pill sits left of the bell, the time and media group left of the wallet,
+        // and the net stat graphs (when shown) left of that
+        const S32 balance_right = mMgBell->getRect().mLeft - 8;
+        if (mBalancePanel->getRect().mRight != balance_right)
+        {
+            LLRect rect = mBalancePanel->getRect();
+            rect.translate(balance_right - rect.mRight, 0);
+            mBalancePanel->setRect(rect);
+        }
+        const S32 time_right = (mBalancePanel->getVisible() ? mBalancePanel->getRect().mLeft : balance_right) - 6;
+        if (mTimeMediaPanel->getRect().mRight != time_right)
+        {
+            LLRect rect = mTimeMediaPanel->getRect();
+            rect.translate(time_right - rect.mRight, 0);
+            mTimeMediaPanel->setRect(rect);
+        }
+        if (mSGBandwidth->getVisible())
+        {
+            const S32 graphs_right = (mTimeMediaPanel->getVisible() ? mTimeMediaPanel->getRect().mLeft : time_right) - 6;
+            if (mSGBandwidth->getRect().mRight != graphs_right)
+            {
+                const S32 top = getRect().getHeight() - 7, bottom = top - (MENU_BAR_HEIGHT - 2);
+                mSGBandwidth->setRect(LLRect(graphs_right - SIM_STAT_WIDTH, top, graphs_right, bottom));
+                mSGPacketLoss->setRect(LLRect(graphs_right - SIM_STAT_WIDTH * 2 - 2, top, graphs_right - SIM_STAT_WIDTH - 2, bottom));
+                mBandwidthButton->setRect(LLRect(graphs_right - SIM_STAT_WIDTH * 2 - 2, top, graphs_right, bottom));
+            }
+        }
+        if (mMgClusterTimer.getElapsedTimeF32() > 1.f)
+        {
+            mMgClusterTimer.reset();
+            updateMgCluster();
+        }
+    }
+    if (mMgStatusSpacer)
+    {
+        S32 left = mMgBell ? mMgBell->getRect().mLeft - 8 : getRect().getWidth();
+        if (mBalancePanel->getVisible() || !mMgBell)
+        {
+            left = llmin(left, mBalancePanel->getRect().mLeft);
+        }
+        if (mTimeMediaPanel->getVisible())
+        {
+            left = llmin(left, mTimeMediaPanel->getRect().mLeft);
+        }
+        if (mMgBell && mSGPacketLoss->getVisible())
+        {
+            left = llmin(left, mSGPacketLoss->getRect().mLeft);
+        }
+        if (mSearchPanel->getVisible())
+        {
+            left = llmin(left, mSearchPanel->getRect().mLeft);
+        }
+        if (mOmnifilterPanel->getVisible())
+        {
+            left = llmin(left, mOmnifilterPanel->getRect().mLeft);
+        }
+        const S32 width = llmax(0, getRect().getWidth() - left + 10);
+        if (mMgStatusSpacer->getRect().getWidth() != width)
+        {
+            mMgStatusSpacer->setTargetDim(width);
+        }
+    }
+    // </MG>
+
     // <FS:Ansariel> This is done in LLStatusBar::updateNetstatVisibility()
     //mSGBandwidth->setVisible(net_stats_visible);
     //mSGPacketLoss->setVisible(net_stats_visible);
@@ -824,6 +1143,20 @@ void LLStatusBar::setVisibleForMouselook(bool visible)
     setBackgroundVisible(visible);
     mIconPresetsCamera->setVisible(visible);
     mIconPresetsGraphic->setVisible(visible);
+    // <MG> narrow top row (see refresh)
+    sMgFit.shown = visible;
+    if (sMgFit.level >= 1)
+    {
+        mTimeMediaPanel->setVisible(false);
+        mSGBandwidth->setVisible(false);
+        mSGPacketLoss->setVisible(false);
+        mBandwidthButton->setVisible(false);
+    }
+    if (sMgFit.level >= 2)
+    {
+        mBalancePanel->setVisible(false);
+    }
+    // </MG>
 }
 
 void LLStatusBar::debitBalance(S32 debit)

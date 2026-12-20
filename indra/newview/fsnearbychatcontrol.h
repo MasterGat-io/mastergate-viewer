@@ -46,6 +46,10 @@ public:
         Optional<LLUIImage*> background_image;
         Optional<LLUIImage*> background_image_disabled;
         Optional<LLUIImage*> background_image_focused;
+        // <MG> grey text shown while the bar is empty and not focused
+        Optional<std::string> hint_text;
+        Optional<LLUIColor>   hint_color;
+        // </MG>
 
         Params()
             : is_default("default", false),
@@ -54,7 +58,9 @@ public:
               background_pad("background_pad", 1),
               background_image("background_image"),
               background_image_disabled("background_image_disabled"),
-              background_image_focused("background_image_focused")
+              background_image_focused("background_image_focused"),
+              hint_text("hint_text"),                                 // <MG/>
+              hint_color("hint_color", LLColor4(1.f, 1.f, 1.f, 0.4f)) // <MG/>
         {}
     };
 
@@ -95,6 +101,8 @@ private:
     LLUIImage*                  mBgImage;
     LLUIImage*                  mBgImageDisabled;
     LLUIImage*                  mBgImageFocused;
+    std::string                 mHintText;  // <MG/>
+    LLUIColor                   mHintColor; // <MG/>
     boost::signals2::connection mRlvBehaviorCallbackConnection;
     boost::signals2::connection mEmojiHelperSettingConnection;
 };

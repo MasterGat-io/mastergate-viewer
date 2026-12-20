@@ -139,6 +139,11 @@ public:
 
         Optional<bool> use_tab_offset;
 
+        // <MG> optional tab label colours (button defaults otherwise)
+        Optional<LLUIColor>                 tab_label_color,
+                                            tab_label_color_selected;
+        // </MG>
+
         Params();
     };
 
@@ -375,6 +380,13 @@ private:
     LLFrameTimer                    mMouseDownTimer;
 
     bool mUseTabOffset;
+
+    // <MG> optional tab label colours
+    bool                            mHasTabLabelColor;
+    bool                            mHasTabLabelColorSelected;
+    LLUIColor                       mTabLabelColor;
+    LLUIColor                       mTabLabelColorSelected;
+    // </MG>
 };
 
 #endif  // LL_TABCONTAINER_H

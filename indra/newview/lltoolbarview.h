@@ -32,6 +32,7 @@
 #include "lltoolbar.h"
 #include "llcommandmanager.h"
 #include "llinventory.h"
+#include "llframetimer.h" // <MG/>
 
 class LLUICtrlFactory;
 
@@ -138,6 +139,21 @@ private:
 
     // <FS:Ansariel> Added to determine if toolbar gets hidden when empty
     bool                mHideBottomOnEmpty;
+
+    // <MG> focus mode: the rails, dock and chat bar fade out when the mouse leaves them
+    void                mgUpdateFocusMode();
+    void                mgSetDockHidden(bool hidden);
+    LLView*             mMgFocusOverlay = nullptr;
+    LLView*             mMgFocusPill = nullptr;
+    LLView*             mMgFocusHint = nullptr;
+    LLView*             mMgFocusHandle = nullptr;
+    std::vector<LLView*> mMgFocusViews;     // what fades and hides
+    LLFrameTimer        mMgFocusIdle;       // time since the mouse was last on the dock
+    F32                 mMgFocusAlpha = 1.f;
+    bool                mMgDockHidden = false;
+    LLView*             mMgLastFocus = nullptr; // compared only, never dereferenced
+    const char*         mMgFocusWhy = "";
+    // </MG>
 };
 
 extern LLToolBarView* gToolBarView;

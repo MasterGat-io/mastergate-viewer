@@ -375,6 +375,7 @@ namespace
         std::string stackErr;
         std::vector<std::string> stackNotes;
         S32 physHulls = 0;   // a <name>_PHYS object made as convex hulls: how many (its weight estimate)
+        F32 lodR[3] = { -1.f, -1.f, -1.f };   // its own LOD shares (Lowest, Low, Medium; LI target, typed); < 0: the scene's
         std::shared_ptr<const RigObj> rig;   // Rig: the skeleton and weights
         Obj() { MM::SceneObject d; memcpy(col, d.colors, sizeof(col)); }
     };
@@ -1921,6 +1922,17 @@ namespace
         S32 view = -1;                // the 3D view shows: -1 the High (off), 0..3 that level, 4 the level Second Life draws from here
     };
     OptState sOpt;
+    const F32 LOD_DEFAULT[3] = { 0.015f, 0.0625f, 0.25f };
+    // a new or opened project starts from the default levels and physics (they belong to a project, not to the resident)
+    void optSceneReset()
+    {
+        for (int i = 0; i < 3; ++i) sOpt.lodRatio[i] = LOD_DEFAULT[i];
+        sOpt.useLods = false;
+        sOpt.phys = PH_DEFAULT;
+        sOpt.view = -1;
+    }
+    bool ownLods(const Obj& o) { return o.lodR[0] >= 0.f && o.lodR[1] >= 0.f && o.lodR[2] >= 0.f; }
+    F32 lodKeep(const Obj& o, int L) { return ownLods(o) ? o.lodR[L] : sOpt.lodRatio[L]; }
     const char* LOD_NAMES[4] = { "Lowest", "Low", "Medium", "High" };
     const char* LOD_SUFFIX[3] = { "_LOD0", "_LOD1", "_LOD2" };
     const char* PHYS_SUFFIX = "_PHYS";
@@ -1954,7 +1966,8 @@ namespace
     const Obj* lodObjFor(const Obj& base, S32 L) { return objNamed(base.name + (L == 4 ? std::string(PHYS_SUFFIX) : std::string(LOD_SUFFIX[llclamp(L, 0, 2)]))); }
     bool anyLodParts() { for (const Obj& o : sL.objs) if (isLodPart(o)) return true; return false; }
     // the upload writes LOD files (yours or Mesh Lab's)
-    bool lodFiles() { return sOpt.useLods || anyLodParts(); }
+    bool anyOwnLods() { for (const Obj& o : sL.objs) if (ownLods(o) && !o.hidden) return true; return false; }
+    bool lodFiles() { return sOpt.useLods || anyLodParts() || anyOwnLods(); }
     size_t triCount(const Mesh& m) { size_t n = 0; for (const auto& f : m.f) if (!f.hide && f.v.size() >= 3) n += f.v.size() - 2; return n; }
     // another object's mesh in this object's own axes
     Mesh meshInObj(const Obj& base, const Obj& part)
@@ -1981,7 +1994,7 @@ namespace
     U32 lodSig(const Obj& o)
     {
         U32 h = hashIn(2166136261u, o.ver);
-        for (F32 r : sOpt.lodRatio) h = hashF(h, r);
+        for (int L = 0; L < 3; ++L) h = hashF(h, lodKeep(o, L));
         h = hashIn(h, (sOpt.kBorders ? 1u : 0u) | (sOpt.kSeams ? 2u : 0u) | (sOpt.kMats ? 4u : 0u));
         h = hashF(h, sOpt.kSharp);
         for (int L = 0; L < 3; ++L)
@@ -2026,7 +2039,7 @@ namespace
             else
             {
                 MM::Topo::SimplifyOpts so;
-                so.ratio = llclamp(sOpt.lodRatio[L], 0.001f, 1.f);
+                so.ratio = llclamp(lodKeep(o, L), 0.001f, 1.f);
                 so.keep = optKeep();
                 so.everyMaterial = true;
                 MM::Topo::simplify(o.mesh, so, v.mesh);
@@ -2112,12 +2125,13 @@ namespace
     void lodOverlay();                         // the level's name over each object while looking at the LODs
     LLSD optCmd(const LLSD& a);                // mlab_opt
     LLSD optLLSD();
-    LLSD optSettings()
+    LLSD optSettings(bool prefsOnly = false)
     {
         LLSD s;
         s["rmMode"] = sOpt.rmMode; s["rmFaces"] = sOpt.rmFaces; s["rmEdge"] = sOpt.rmEdge; s["simRatio"] = sOpt.simRatio;
         s["planarDeg"] = sOpt.planarDeg; s["quadDeg"] = sOpt.quadDeg;
         s["kBorders"] = sOpt.kBorders; s["kSeams"] = sOpt.kSeams; s["kMats"] = sOpt.kMats; s["kSharp"] = sOpt.kSharp;
+        if (prefsOnly) return s;   // the levels and physics are the project's
         s["lodRatio"] = LLSD::emptyArray();
         for (F32 r : sOpt.lodRatio) s["lodRatio"].append(r);
         s["useLods"] = sOpt.useLods; s["phys"] = sOpt.phys;
@@ -7368,9 +7382,25 @@ namespace
                         const std::string nm = LOD_NAMES[lv];
                         if (ls && ls->mine[lv]) { label(nm + " (your object)", std::to_string(ls->tris[lv]) + " tris", C_ACC); continue; }
                         const S32 ki = lv;
-                        num1(nm + ": keep %", std::string("op_l") + std::to_string(lv), sOpt.lodRatio[lv] * 100.f, sOpt.lodRatio[lv] < 0.05f ? 0.1f : 1.f, 0.1f, 100.f, false,
-                             [ki](F32 v, bool) { LLSD a; a["lodRatio"] = LLSD::emptyArray(); for (int i = 0; i < 3; ++i) a["lodRatio"].append(i == ki ? v / 100.f : sOpt.lodRatio[i]); MGPhoneMeshLab::runCommand("mlab_opt", a); });
-                        if (ls) label("  " + nm, std::to_string(ls->tris[lv]) + " tris", C_DIM);
+                        const F32 kv = o ? lodKeep(*o, lv) : sOpt.lodRatio[lv];
+                        num1(nm + ": keep %", std::string("op_l") + std::to_string(lv), kv * 100.f, kv < 0.05f ? 0.1f : 1.f, 0.1f, 100.f, false,
+                             [ki](F32 v, bool) { const Obj* ao = activeObj(); LLSD a; a["lodRatio"] = LLSD::emptyArray(); for (int i = 0; i < 3; ++i) a["lodRatio"].append(i == ki ? v / 100.f : (ao ? lodKeep(*ao, i) : sOpt.lodRatio[i])); MGPhoneMeshLab::runCommand("mlab_opt", a); });
+                        if (ls)
+                        {
+                            const bool thin = ls->tris[lv] < (size_t)llmax<S32>(lv == 2 ? 12 : 4, (S32)(ls->tris[3] * (lv == 2 ? 0.05f : 0.01f)));
+                            label("  " + nm, std::to_string(ls->tris[lv]) + " tris" + (thin ? " (too few: it breaks up)" : ""), thin ? C_WARN : C_DIM);
+                        }
+                    }
+                    if (o)
+                    {
+                        label(ownLods(*o) ? "These levels: this object's own" : "These levels: the project's", "", C_DIM);
+                        std::vector<Btn> lb;
+                        if (ownLods(*o)) lb.push_back(Btn("Use the project's", "Back to the levels every other object uses", true, std::function<void(MASK)>([](MASK) { MGPhoneMeshLab::runCommand("mlab_opt", LLSD().with("lodReset", true)); })));
+                        if (sL.objs.size() > 1)
+                            lb.push_back(Btn("Same for all", "Every object gets these levels", true, std::function<void(MASK)>([](MASK) {
+                                const Obj* ao = activeObj(); if (!ao) return; LLSD a; a["all"] = true; a["lodRatio"] = LLSD::emptyArray(); for (int i = 0; i < 3; ++i) a["lodRatio"].append(lodKeep(*ao, i)); MGPhoneMeshLab::runCommand("mlab_opt", a); })));
+                        lb.push_back(Btn("Defaults", "Back to Mesh Lab's levels (Medium 25 %, Low 6.25 %, Lowest 1.5 %) on every object", true, std::function<void(MASK)>([](MASK) { MGPhoneMeshLab::runCommand("mlab_opt", LLSD().with("lodDefaults", true)); })));
+                        buttons(lb);
                     }
                     if (ls)
                         for (int lv = 0; lv < 3; ++lv)
@@ -9663,6 +9693,9 @@ namespace
             if (!o.gen.empty()) s.extra["gen"] = o.gen;
             if (!o.mods.empty()) s.extra["mods"] = o.mods;
             if (o.physHulls > 0) s.extra["hulls"] = std::to_string(o.physHulls);
+            if (ownLods(o)) s.extra["lod"] = llformat("%g %g %g", o.lodR[0], o.lodR[1], o.lodR[2]);
+            if (so.empty())   // the scene's levels and physics, on the first object
+                s.extra["scene"] = llformat("%g %g %g %d %d", sOpt.lodRatio[0], sOpt.lodRatio[1], sOpt.lodRatio[2], sOpt.useLods ? 1 : 0, sOpt.phys);
             if (o.rig) s.extra["rig"] = rigToText(*o.rig);
             so.push_back(s);
         }
@@ -9678,6 +9711,7 @@ namespace
         curveStop();
         rigDropPending();
         sL.objs.clear();
+        optSceneReset();
         for (auto& s : so)
         {
             Obj o;
@@ -9703,6 +9737,25 @@ namespace
             if (mo != s.extra.end() && !mo->second.empty()) { o.mods = mo->second; o.base = o.mesh; }
             auto hu = s.extra.find("hulls");
             if (hu != s.extra.end()) o.physHulls = atoi(hu->second.c_str());
+            auto lx = s.extra.find("lod");
+            if (lx != s.extra.end())
+            {
+                F32 r[3] = { -1.f, -1.f, -1.f };
+                if (sscanf(lx->second.c_str(), "%f %f %f", &r[0], &r[1], &r[2]) == 3)
+                    for (int i = 0; i < 3; ++i) o.lodR[i] = llclamp(r[i], 0.001f, 1.f);
+            }
+            auto sx = s.extra.find("scene");
+            if (sx != s.extra.end())
+            {
+                F32 r[3];
+                int use = 0, ph = 0;
+                if (sscanf(sx->second.c_str(), "%f %f %f %d %d", &r[0], &r[1], &r[2], &use, &ph) == 5)
+                {
+                    for (int i = 0; i < 3; ++i) sOpt.lodRatio[i] = llclamp(r[i], 0.001f, 1.f);
+                    sOpt.useLods = use != 0;
+                    sOpt.phys = llclamp(ph, 0, PH_COUNT - 1);
+                }
+            }
             auto rgx = s.extra.find("rig");
             if (rgx != s.extra.end()) o.rig = rigFromText(rgx->second, o);
             sL.objs.push_back(o);
@@ -9811,7 +9864,7 @@ namespace
         d["sculpt"] = LLSD().with("type", sSc.set.type).with("rPx", sSc.rPx).with("strength", sSc.set.strength).with("falloff", sSc.set.falloff)
                             .with("autoSmooth", sSc.set.autoSmooth).with("frontOnly", sSc.set.frontOnly).with("sym", sSc.set.sym)
                             .with("voxel", sSc.voxel).with("keep", sSc.keep).with("filter", sSc.filter);
-        d["opt"] = optSettings();   // Optimize: remesh / simplify / LOD settings
+        d["opt"] = optSettings(true);   // Optimize: the remesh / simplify settings (the LODs are the project's)
         d["libRoots"] = LLSD::emptyArray();
         for (const auto& r : sL.libRoots) d["libRoots"].append(r);
         d["favs"] = LLSD::emptyArray();
@@ -9900,7 +9953,12 @@ namespace
             if (s.has("keep")) sSc.keep = llclamp((F32)s["keep"].asReal(), 0.02f, 0.95f);
             if (s.has("filter")) sSc.filter = llclamp((F32)s["filter"].asReal(), 0.05f, 1.f);
         }
-        if (d.has("opt")) optApply(d["opt"]);
+        if (d.has("opt"))
+        {
+            LLSD op = d["opt"];   // older files kept the LOD levels here: they no longer carry over
+            op.erase("lodRatio"); op.erase("useLods"); op.erase("phys");
+            optApply(op);
+        }
         sL.libRoots.clear();
         for (const LLSD& r : llsd::inArray(d["libRoots"])) if (!r.asString().empty()) sL.libRoots.push_back(r.asString());
         sFavs.clear();
@@ -10128,6 +10186,16 @@ namespace
         {
             // the uploader loads the High, then finds name_LOD2.dae ... name_PHYS.dae itself ("Load from file")
             fmp->loadModelWithLodFiles(path);
+            for (const Obj* so : src)
+            {
+                if (!so || lodObjFor(*so, 2)) continue;
+                const LodSet& ls = lodsOf(*so);
+                if (ls.tris[2] < (size_t)llmax<S32>(12, (S32)(ls.tris[3] * 0.05f)))
+                {
+                    warn += so->name + "'s Medium has only " + std::to_string(ls.tris[2]) + " tris (it breaks up a few metres away: Optimize > LODs, Defaults). ";
+                    break;
+                }
+            }
             sL.hint = (warn.empty() ? std::string() : "Careful: " + warn) +
                       llformat("The uploader got your LODs (%d file%s). Check them in its preview, then Calculate weights and fee.", extra, extra == 1 ? "" : "s");
         }
@@ -14976,9 +15044,9 @@ namespace
         for (F32 x : r.ratio) out["lodTris"].append((S32)llmax(1.f, (F32)in.highTris * x * llmin(r.highKeep, 1.f)));
         if (a["apply"].asBoolean() && r.why != "physics" && r.why != "impossible")
         {
-            for (int k = 0; k < 3; ++k) sOpt.lodRatio[k] = llclamp(r.ratio[k], 0.001f, 1.f);
+            for (int k = 0; k < 3; ++k) o->lodR[k] = llclamp(r.ratio[k], 0.001f, 1.f);   // this object only
             sOpt.useLods = true;
-            sSaveUI = true;
+            sL.dirty = true;
             if (r.highKeep < 0.999f && a["simplify"].asBoolean())
             {
                 pushUndo();
@@ -16385,9 +16453,14 @@ namespace
         s["lodFiles"] = lodFiles();
         s["physFile"] = physFile();
         s["factor"] = lodFactor();
+        s["sceneLodRatio"] = LLSD::emptyArray();
+        for (F32 r : sOpt.lodRatio) s["sceneLodRatio"].append(r);
         if (const Obj* o = activeObj())
         {
             s["name"] = o->name;
+            s["own"] = ownLods(*o);
+            s["lodRatio"] = LLSD::emptyArray();
+            for (int L = 0; L < 3; ++L) s["lodRatio"].append(lodKeep(*o, L));
             s["tris"] = (S32)triCount(o->mesh);
             s["faces"] = isz(o->mesh.f.size());
             s["points"] = isz(o->mesh.p.size());
@@ -16412,8 +16485,22 @@ namespace
     LLSD optCmd(const LLSD& a)
     {
         const bool lodsTouched = a.has("lodRatio");
-        if (optApply(a)) sSaveUI = true;
+        LLSD aa = a;
+        Obj* lo = activeObj();
+        if (lodsTouched && a["lodRatio"].isArray() && !a["all"].asBoolean() && lo && !isLodPart(*lo))
+        {
+            // the active object's own levels (the others keep theirs)
+            for (int i = 0; i < 3; ++i) lo->lodR[i] = llclamp((F32)a["lodRatio"][i < (int)a["lodRatio"].size() ? i : 0].asReal(), 0.001f, 1.f);
+            aa.erase("lodRatio");
+            sL.dirty = true;
+        }
+        else if (lodsTouched && a["all"].asBoolean())
+            for (auto& x : sL.objs) for (F32& r : x.lodR) r = -1.f;   // every object on the same levels
+        if (a["lodReset"].asBoolean() && lo) { for (F32& r : lo->lodR) r = -1.f; sL.dirty = true; }
+        if (a["lodDefaults"].asBoolean()) { for (int i = 0; i < 3; ++i) sOpt.lodRatio[i] = LOD_DEFAULT[i]; for (auto& x : sL.objs) for (F32& r : x.lodR) r = -1.f; sL.dirty = true; }
+        if (optApply(aa)) sSaveUI = true;   // the tools' settings
         if (lodsTouched) sOpt.useLods = true;   // setting the levels means using them
+        sL.dirty = sL.dirty || lodsTouched || a.has("useLods") || a.has("phys");
         if (a.has("view"))
         {
             sOpt.view = llclamp((S32)a["view"].asInteger(), -1, 4);
@@ -23903,6 +23990,7 @@ namespace MGPhoneMeshLab
             keepUnsaved();
             rigDropPending();
             sL.objs.clear();
+            optSceneReset();   // the default LODs and physics, not the last project's
             sL.active = -1;
             sL.edit = false;
             sL.undo.clear();

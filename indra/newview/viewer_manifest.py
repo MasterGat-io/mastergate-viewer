@@ -223,7 +223,7 @@ class ViewerManifest(LLManifest,FSViewerManifest):
                     self.path(pattern)
             with self.prefix(src_dst="skins"):
                     self.path("skins.xml")
-                    for skin in ("default", "mastergate"):
+                    for skin in ("default", "mastergate", "mastergate_neo"):  # <MG/>
                         with self.prefix(src_dst=skin):
                             # include the entire textures directory recursively
                             with self.prefix(src_dst="textures"):

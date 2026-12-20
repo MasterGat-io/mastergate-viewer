@@ -232,7 +232,9 @@ LLTabContainer::Params::Params()
     use_ellipses("use_ellipses"),
     label_shadow("label_shadow",false),     // no drop shadowed labels by default -Zi
     font_halign("halign"),
-    use_tab_offset("use_tab_offset", false)
+    use_tab_offset("use_tab_offset", false),
+    tab_label_color("tab_label_color"), // <MG/>
+    tab_label_color_selected("tab_label_color_selected") // <MG/>
 {}
 
 LLTabContainer::LLTabContainer(const LLTabContainer::Params& p)
@@ -277,7 +279,13 @@ LLTabContainer::LLTabContainer(const LLTabContainer::Params& p)
     mTabsFlashingColor(p.tabs_flashing_color),
     mUseTabEllipses(p.use_ellipses),
     mUseTabOffset(p.use_tab_offset),
-    mDropShadowedText(p.label_shadow)           // <FS:Zi> support for drop shadowed tab labels
+    mDropShadowedText(p.label_shadow),          // <FS:Zi> support for drop shadowed tab labels
+    // <MG>
+    mHasTabLabelColor(p.tab_label_color.isProvided()),
+    mHasTabLabelColorSelected(p.tab_label_color_selected.isProvided()),
+    mTabLabelColor(p.tab_label_color),
+    mTabLabelColorSelected(p.tab_label_color_selected)
+    // </MG>
 {
     // AO: Treat the IM tab container specially
     if (getName() == "im_box_tab_container")
@@ -1227,6 +1235,16 @@ void LLTabContainer::addTabPanel(const TabPanelParams& panel)
         p.font(mFont);
         p.font_halign = mFontHalign;
         p.label_shadow(mDropShadowedText);
+        // <MG>
+        if (mHasTabLabelColor)
+        {
+            p.label_color(mTabLabelColor);
+        }
+        if (mHasTabLabelColorSelected)
+        {
+            p.label_color_selected(mTabLabelColorSelected);
+        }
+        // </MG>
         p.label(trimmed_label);
         p.click_callback.function(boost::bind(&LLTabContainer::onTabBtn, this, _2, child));
         if (indent)

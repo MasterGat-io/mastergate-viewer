@@ -1,0 +1,469 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<!-- <MG> MasterGate Neo override of the default file. The side rails run the full height (from under
+     the places row to the bottom of the screen); between them, the chat bar and the dock sit on the
+     bottom edge, the dock in the bottom right corner. The left rail has a "+" button at the bottom
+     that opens the toolbar buttons window. -->
+<toolbar_view
+ follows="all"
+ layout="topleft"
+ name="toolbar view"
+ height="500"
+ width="1024"
+ left="0"
+ top="0"
+ mouse_opaque="false"
+ tab_stop="false"
+ visible="true">
+  <layout_stack name="vertical_toolbar_stack"
+                orientation="horizontal"
+                left="0"
+                top="0"
+                width="1024"
+                height="500"
+                follows="all"
+                border_size="0"
+                mouse_opaque="false">
+
+      <!-- Left rail -->
+      <layout_panel name="left_toolbar_panel"
+                    auto_resize="false"
+                    height="500"
+                    width="48"
+                    mouse_opaque="false">
+        <!-- the strip itself; it starts under the places row (30 px) -->
+        <icon follows="all"
+              layout="topleft"
+              left="0"
+              top="30"
+              right="-1"
+              bottom="-1"
+              mouse_opaque="false"
+              image_name="MG_Neo_Rail"
+              name="mg_rail_bg" />
+        <!-- FS:Ansariel: Special vertical toolbar -->
+        <toolbar_vertical follows="left|top|bottom"
+                 name="toolbar_left"
+                 width="48"
+                 left="0"
+                 top="32"
+                 bottom="-52"
+                 side="left"
+                 button_display_mode="icons_only">
+	             <icon layout="topleft"
+	                   height="15"
+	                   width="28"
+	                   follows="left|top"
+	                   top="20"
+	                   left="10"
+	                   tab_stop="false"
+                       visible="false"
+	                   image_name="Caret_Left_Icon"
+	                   name="caret" />
+        </toolbar_vertical> <!-- FS:Ansariel: Special vertical toolbar -->
+        <button name="mg_rail_customise"
+                tool_tip="Customise side bar: drag more buttons onto it"
+                label=""
+                chrome="true"
+                follows="left|bottom"
+                layout="topleft"
+                left="6"
+                top="456"
+                width="36"
+                height="36"
+                image_unselected="Toolbar_Middle_Off"
+                image_hover_unselected="Toolbar_Middle_Over"
+                image_pressed="Toolbar_Middle_Over"
+                image_selected="Toolbar_Middle_Selected"
+                image_hover_selected="Toolbar_Middle_Selected"
+                image_pressed_selected="Toolbar_Middle_Selected"
+                image_overlay="MG_Neo_Plus_Icon"
+                image_overlay_color="MgNeoIcon"
+                image_overlay_selected_color="MgNeoIconOn">
+          <button.init_callback
+                function="Button.SetFloaterToggle"
+                parameter="toybox" />
+        </button>
+      </layout_panel>
+
+      <!-- Middle: free space above, chat bar and dock below -->
+      <layout_panel name="vertical_toolbar_panel"
+                    auto_resize="true"
+                    width="928"
+                    height="500"
+                    mouse_opaque="false">
+        <layout_stack name="bottom_toolbar_stack"
+                      orientation="vertical"
+                      left="0"
+                      top="0"
+                      width="928"
+                      height="500"
+                      follows="all"
+                      border_size="0"
+                      mouse_opaque="false">
+
+          <layout_panel name="non_toolbar_panel"
+                        auto_resize="true"
+                        mouse_opaque="false"
+                        height="428"
+                        width="928">
+            <view top="0"
+                  follows="all"
+                  height="428"
+                  left="0"
+                  mouse_opaque="false"
+                  name="floater_snap_region"
+                  width="928"/>
+            <view top="0"
+                  follows="left|top|bottom"
+                  height="428"
+                  left="0"
+                  mouse_opaque="false"
+                  name="minimized_floaters_region"
+                  width="160"/>
+            <panel follows="left|top|right"
+                   layout="topleft"
+                   height="30"
+                   left_pad="10"
+                   mouse_opaque="false"
+                   name="chiclet_container"
+                   tab_stop="false"
+                   top="40"
+                   bg_visible="false"
+                   width="20">
+            </panel>
+            <!-- FS:Ansariel: For chiclets and notices at bottom -->
+            <panel follows="left|bottom|right"
+                   layout="topleft"
+                   height="30"
+                   left_pad="-20"
+                   mouse_opaque="false"
+                   name="chiclet_container_bottom"
+                   tab_stop="false"
+                   bottom="-1"
+                   bg_visible="false"
+                   width="20">
+            </panel>
+            <!-- END FS:Ansariel: For chiclets and notices at bottom -->
+          </layout_panel>
+
+          <!-- Panel to take up the chat bar / tool bar layout stack -->
+          <layout_panel name="bottom_toolbar_panel"
+                        auto_resize="false"
+                        height="72"
+                        width="928"
+                        mouse_opaque="false">
+
+          <!-- Horizontal panel to take up the chat bar and the tool bar -->
+          <layout_stack name="chat_bar_stack"
+                        orientation="horizontal"
+                        left="0"
+                        top="0"
+                        width="928"
+                        height="72"
+                        follows="all"
+                        save_sizes="false"
+                        border_size="0"
+                        resize_bar_overlap="8"
+                        mouse_opaque="false">
+
+          <!-- The chat bar / stand fly stack container -->
+          <layout_panel name="chat_bar_stand_fly_container_panel"
+                        min_dim="340"
+                        auto_resize="false"
+                        user_resize="true"
+                        width="340"
+                        height="72"
+                        right="-1"
+                        mouse_opaque="false">
+
+          <!-- Vertical stack to house the stand fly buttons and the chat bar below -->
+          <layout_stack name="chat_bar_stand_fly_stack"
+                        orientation="vertical"
+                        left="0"
+                        top="0"
+                        right="-1"
+                        height="72"
+                        follows="all"
+                        border_size="0"
+                        mouse_opaque="false">
+
+          <!-- Panel to house the stand fly buttons, will expand down if chatbar is hidden -->
+          <layout_panel name="stand_fly_layout_panel"
+                        auto_resize="true"
+                        user_resize="false"
+                        height="30"
+                        right="-1"
+                        mouse_opaque="false">
+
+          <panel top="0"
+                 layout="topleft"
+                 follows="right|bottom"
+                 height="30"
+                 right="-10"
+                 mouse_opaque="false"
+                 tab_stop="false"
+                 name="state_management_buttons_container"
+                 visible="false"
+                 width="158" />
+
+          </layout_panel>
+
+          <!-- The chat bar itself: on the bottom edge, next to the rail -->
+          <layout_panel name="chat_bar_layout_panel"
+                        auto_resize="false"
+                        user_resize="false"
+                        height="42"
+                        right="-1"
+                        mouse_opaque="false"
+                        bg_opaque_image="MG_Neo_BarLeft"
+                        background_visible="true"
+                        bg_opaque_image_overlay="White"
+                        background_opaque="true">
+
+          <button name="local_chat_button"
+                  tool_tip="Shows/hides nearby chat window (CTRL+H)"
+                  label="Nearby"
+                  chrome="true"
+                  follows="left|top"
+                  layout="topleft"
+                  height="30"
+                  left="6"
+                  top="6"
+                  width="80"
+                  font="SansSerifBold"
+                  halign="left"
+                  pad_left="12"
+                  label_color="MgNeoIconHover"
+                  label_color_selected="MgNeoIconOn"
+                  label_shadow="false"
+                  image_unselected="MG_Neo_Soft_Off"
+                  image_hover_unselected="MG_Neo_Soft_Over"
+                  image_pressed="MG_Neo_Soft_Press"
+                  image_selected="MG_Neo_Soft_Selected"
+                  image_hover_selected="MG_Neo_Soft_Selected"
+                  image_pressed_selected="MG_Neo_Soft_Press"
+                  image_overlay="MG_Neo_Chevron_Icon"
+                  image_overlay_alignment="right"
+                  image_overlay_color="MgNeoIcon"
+                  image_overlay_selected_color="MgNeoIconOn"
+                  pad_right="10">
+          <commit_callback
+                  function="Floater.Toggle"
+                  parameter="fs_nearby_chat" />
+          </button>
+
+          <fs_nearby_chat_voice_monitor layout="topleft"
+                                        name="default_chat_bar"
+                                        default="true"
+                                        height="30"
+                                        left_pad="4"
+                                        top="6"
+                                        right="-42"
+                                        follows="left|right|bottom"
+                                        spellcheck="true"
+                                        background_image="MG_Neo_Field_Off"
+                                        background_image_focused="MG_Neo_Field_Active"
+                                        background_image_disabled="MG_Neo_Field_Off"
+                                        text_pad_left="6"
+                                        hint_text="Say something..."
+                                        hint_color="MgNeoIcon"
+                                        visible="true" />
+
+          <button name="mg_chat_send"
+                  tool_tip="Say it (Enter)"
+                  label=""
+                  chrome="true"
+                  follows="right|top"
+                  layout="topleft"
+                  height="30"
+                  width="30"
+                  top="6"
+                  right="-6"
+                  image_unselected="MG_Neo_Send_Off"
+                  image_hover_unselected="MG_Neo_Send_Over"
+                  image_pressed="MG_Neo_Send_Press"
+                  image_selected="MG_Neo_Send_Off"
+                  image_pressed_selected="MG_Neo_Send_Press"
+                  image_overlay="MG_Neo_Send_Icon"
+                  image_overlay_color="MgNeoInk"
+                  image_overlay_selected_color="MgNeoInk" />
+
+          </layout_panel>
+          <!-- The chat bar itself -->
+
+          </layout_stack>
+          <!-- Vertical stack to house the stand fly buttons and the chat bar below -->
+
+          </layout_panel>
+          <!-- The chat bar / stand fly stack container -->
+
+          <!-- The dock: on the bottom edge, in the bottom right corner -->
+          <layout_panel name="toolbar_panel"
+                        auto_resize="true"
+                        user_resize="true"
+                        height="72"
+                        width="588"
+                        mouse_opaque="false">
+
+            <toolbar layout="topleft"
+                     button_panel.bg_opaque_image="MG_Neo_BarRight" button_panel.bg_opaque_image_overlay="White"
+                     name="toolbar_bottom"
+                     height="72"
+                     left="0"
+                     right="-1"
+                     top="0"
+                     side="bottom"
+                     follows="left|right|bottom"
+                     button_display_mode="icons_with_text"
+                     max_rows="2"
+                     visible="true">
+                     <icon layout="topleft"
+	                    height="28"
+	                    width="15"
+	                    follows="left|top"
+	                    top="20"
+	                    left="10"
+	                    tab_stop="false"
+                        visible="false"
+                        use_draw_context_alpha="false"
+	                    image_name="Caret_Bottom_Icon"
+	                    name="caret" />
+            </toolbar>
+
+          </layout_panel>
+          <!-- The dock -->
+
+          </layout_stack>
+          <!-- Horizontal panel to take up the chat bar and the tool bar -->
+
+          </layout_panel>
+          <!-- Panel to take up the chat bar / tool bar layout stack -->
+
+        </layout_stack>
+      </layout_panel>
+
+      <!-- Right rail (empty unless buttons are dragged onto it) -->
+      <layout_panel name="right_toolbar_panel"
+                    auto_resize="false"
+                    height="500"
+                    width="48"
+                    mouse_opaque="false">
+        <!-- FS:Ansariel: Special vertical toolbar -->
+        <toolbar_vertical
+          button_panel.bg_opaque_image="MG_Neo_Dock" button_panel.bg_opaque_image_overlay="White" button_panel.background_visible="true"
+          follows="right|top|bottom"
+          name="toolbar_right"
+          width="48"
+          left="0"
+          top="40"
+          bottom="-10"
+          side="right"
+          button_display_mode="icons_only">
+	      <icon layout="topleft"
+	            height="15"
+	            width="28"
+	            follows="left|top"
+	            top="20"
+	            left="10"
+	            tab_stop="false"
+                visible="false"
+	            image_name="Caret_Right_Icon"
+	            name="caret" />
+        </toolbar_vertical> <!-- FS:Ansariel: Special vertical toolbar -->
+      </layout_panel>
+  </layout_stack>
+
+  <!-- Focus mode (World > Photo and Video): shown while the bars are hidden. The code
+       centres the hint and handle and keeps the pill in the corner. -->
+  <panel name="mg_focus_overlay"
+         follows="all"
+         layout="topleft"
+         left="0"
+         top="0"
+         width="1024"
+         height="500"
+         mouse_opaque="false"
+         tab_stop="false"
+         background_visible="false"
+         visible="false">
+    <text name="mg_focus_hint"
+          follows="left|bottom"
+          layout="topleft"
+          left="0"
+          top="460"
+          width="260"
+          height="16"
+          halign="center"
+          font="SansSerifSmall"
+          text_color="MgNeoMuted"
+          mouse_opaque="false"
+          use_ellipses="false">Move the mouse here to show the dock</text>
+    <icon name="mg_focus_handle"
+          follows="left|bottom"
+          layout="topleft"
+          left="0"
+          top="484"
+          width="120"
+          height="6"
+          image_name="MG_Neo_Handle"
+          mouse_opaque="false" />
+    <panel name="mg_focus_pill"
+           follows="left|bottom"
+           layout="topleft"
+           left="900"
+           top="446"
+           width="84"
+           height="44"
+           mouse_opaque="true"
+           tab_stop="false"
+           background_visible="true"
+           background_opaque="true"
+           bg_opaque_image="MG_Neo_Dock"
+           bg_opaque_image_overlay="White"
+           bg_alpha_image="MG_Neo_Dock"
+           bg_alpha_image_overlay="White">
+      <button name="mg_focus_chat"
+              tool_tip="Nearby chat"
+              label=""
+              chrome="true"
+              follows="left|top"
+              layout="topleft"
+              left="4"
+              top="4"
+              width="36"
+              height="36"
+              image_unselected="MG_Neo_Soft_Selected"
+              image_hover_unselected="MG_Neo_Soft_Over"
+              image_pressed="MG_Neo_Soft_Press"
+              image_selected="MG_Neo_Soft_Selected"
+              image_hover_selected="MG_Neo_Soft_Over"
+              image_pressed_selected="MG_Neo_Soft_Press"
+              image_overlay="Command_Chat_Icon"
+              image_overlay_color="MgNeoIconOn"
+              image_overlay_selected_color="MgNeoIconOn">
+        <commit_callback function="Floater.Toggle" parameter="fs_nearby_chat" />
+      </button>
+      <button name="mg_focus_phone"
+              tool_tip="MG Phone"
+              label=""
+              chrome="true"
+              follows="left|top"
+              layout="topleft"
+              left="44"
+              top="4"
+              width="36"
+              height="36"
+              image_unselected="MG_Neo_Accent_Off"
+              image_hover_unselected="MG_Neo_Accent_Over"
+              image_pressed="MG_Neo_Accent_Press"
+              image_selected="MG_Neo_Accent_Selected"
+              image_hover_selected="MG_Neo_Accent_Over"
+              image_pressed_selected="MG_Neo_Accent_Press"
+              image_overlay="Command_MGPhone_Icon"
+              image_overlay_color="MgNeoInk"
+              image_overlay_selected_color="MgNeoInk">
+        <commit_callback function="Floater.ToggleOrBringToFront" parameter="mg_phone" />
+      </button>
+    </panel>
+  </panel>
+</toolbar_view>

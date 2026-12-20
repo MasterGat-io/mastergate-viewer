@@ -155,6 +155,8 @@ set(viewer_SOURCE_FILES
     fsfloaterwearablefavorites.cpp
     fsfloaterwhitelisthelper.cpp
     mgfloaterphone.cpp # <MG/> native MG Phone panel
+    mgfloaterpalette.cpp # <MG/> Ctrl+K command palette
+    mgmegamenu.cpp # <MG/> wide World menu
     mgphoneauth.cpp # <MG/> automatic sign-in + native notifications
     mgphonecalls.cpp # <MG/> voice calls in the MG Phone
     mgphonecamera.cpp # <MG/> pro capture controls for the MG Phone Camera
@@ -1075,6 +1077,8 @@ set(viewer_HEADER_FILES
     fsfloaterwearablefavorites.h
     fsfloaterwhitelisthelper.h
     mgfloaterphone.h # <MG/>
+    mgfloaterpalette.h # <MG/>
+    mgmegamenu.h # <MG/>
     mgphoneauth.h # <MG/>
     mgphonecalls.h # <MG/>
     mgphonecamera.h # <MG/>

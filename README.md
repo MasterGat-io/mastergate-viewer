@@ -1,76 +1,62 @@
 <img align="left" width="100" height="100" src="indra/newview/icons/release/firestorm_256.png" alt="MasterGate Viewer logo"/>
 
-**[MasterGate Viewer](https://mastergate.io/viewer/) is a free third-party viewer for Second Life with the MasterGate phone (MG Phone) built in.**
+# MasterGate Viewer
 
-This repository contains its full source code. MasterGate Viewer is made by [MasterGate](https://mastergate.io) and based on [Firestorm](https://github.com/FirestormViewer/phoenix-firestorm) and the [Second Life viewer](https://github.com/secondlife/viewer). It is **not provided or supported by Linden Lab** or by The Phoenix Firestorm Project.
+**A free third-party viewer for Second Life, with the MasterGate phone (MG Phone) and its creator studios built in.**
+
+[![Release](https://img.shields.io/github/v/release/MasterGat-io/mastergate-viewer?label=release&color=00b3cc)](../../releases)
+[![Build](https://github.com/MasterGat-io/mastergate-viewer/actions/workflows/mastergate_build.yml/badge.svg)](../../actions/workflows/mastergate_build.yml)
+[![License: LGPL 2.1](https://img.shields.io/badge/license-LGPL%202.1-00b3cc)](doc/LGPL-license.txt)
+![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-00b3cc)
 
 <br clear="left"/>
 
+MasterGate Viewer is made by [MasterGate](https://mastergate.io) and based on [Firestorm](https://github.com/FirestormViewer/phoenix-firestorm) and the [Second Life viewer](https://github.com/secondlife/viewer). This repository contains its full source code. It is **not provided or supported by Linden Lab** or by The Phoenix Firestorm Project.
+
 <p align="center"><img src="doc/mastergate/viewer-inworld.webp" width="860" alt="MasterGate Viewer in Second Life, with the MG Phone open next to the 3D view"/></p>
+
+**Contents:** [Download](#download) · [What's new in 7.4.0](#whats-new-in-740) · [Features](#features) · [Creator studios](#creator-studios) · [Build apps for the MG Phone](#build-apps-for-the-mg-phone) · [For viewer developers](#for-viewer-developers) · [Building](#building) · [Support](#support) · [License and credits](#license-and-credits)
 
 ## Download
 
-Windows, macOS (beta) and Linux (beta): **https://mastergate.io/viewer/**. The packages are also attached to the [releases](../../releases) here, with SHA-256 checksums.
+| System | Requirements |
+|---|---|
+| **Windows** | Windows 10 / 11, 64-bit |
+| **macOS** | macOS 11 or later, Apple Silicon or Intel (signed and notarized by Apple) |
+| **Linux** | 64-bit, glibc 2.35 or later (e.g. Ubuntu 22.04) |
 
-Installing over an older version keeps your settings. When a new release is out, the viewer offers the update itself.
+Get it at **https://mastergate.io/viewer/**. Every package is also attached to the [releases](../../releases) on GitHub, with SHA-256 checksums.
 
-## New: Mesh Lab
+Installing over an older version keeps your settings. When a new version is out, the viewer offers the update itself.
 
-A 3D modeller in the MG Phone that builds mesh for Second Life right in the 3D view, at your scene's real scale and light. It is a member app: sign in with your MasterGate account to use it.
+## What's new in 7.4.0
 
-- **Model:** polygon editing (extrude, inset, bevel, loop cut, knife, bridge, spin, mirror), parametric parts (walls with openings, windows, doors, stairs, roofs, columns), curves (roads, pipes, rails, fences) and a modifier stack (array, mirror, bevel, solidify, boolean).
-- **Sculpt** with brushes, masks and voxel remesh; **paint** in 3D on layers with smart masks and decals.
-- **Texture:** UV unwrap and projectors, a PBR material library (your folders, Poly Haven, ambientCG), texture tools, and baking (ambient occlusion, worn edges, high to low poly).
-- **Second Life ready:** live land impact, a solver for a target land impact (LODs), physics shapes, an upload check, and upload of the mesh with its materials from the Ship workspace.
-- **Mesh Lab for Claude:** connect your own Claude (Claude Desktop) and it builds in Mesh Lab from a description or a photo. It works only on this computer (127.0.0.1, with a token), and it cannot upload or spend L$: you press the upload buttons yourself. Install: https://mastergate.io/viewer/claude/. Turn it off with the debug setting `MGMeshLabClaude`.
+**MasterGate Neo, a new look.** It is the new default skin. The original look stays available as **MasterGate Classic**: pick it under **Look** on the login screen.
 
-## Creator Lab and Motion Lab
+- **Layout:** a slim side rail, with a **+** to add buttons, and the dock and chat bar on the bottom edge. The bell, wallet and avatar sit at the top right.
+- **Focus mode:** the dock, rail and chat bar fade out when you are not using them. Move the mouse to the bottom or left edge to bring them back. Turn it off in *World › Photo and Video › Focus Mode*.
+- **Ctrl+K command palette:** one search box for every menu item, toolbar button, favorite landmark and friend. Camera controls moved to Ctrl+Shift+K.
+- **A wide World menu**, in columns with headings, with the sky presets as one-click chips.
+- **One top row on Windows:** the menus and the window buttons share it, instead of a separate title bar.
+- **Small improvements:** the favorites bar is back, the AO has an on/off switch on the dock, and the Inventory header shows the item count.
 
-Two creator studios in the MG Phone, working directly on your avatar in the 3D view. They are member apps: sign in with your MasterGate account to use them.
+**Mesh Lab**
 
-### Motion Lab: an animation studio on your own avatar
+- **Mesh Lab for Claude** can now sculpt, with every Mesh Lab brush, and paint in 3D.
+- **Uploads:** upload only the selected objects.
+- **LODs:** give each object its own LOD levels.
+- **The scene follows you** when you teleport or reopen Mesh Lab somewhere else.
 
-<p align="center"><img src="doc/mastergate/motionlab-path.webp" width="860" alt="Motion Lab: a path through waypoints with the motion trails of the hands and feet, and the timeline"/></p>
+**Built on Firestorm 7.4.0** (preview code, Linden Lab viewer 26.5.1):
 
-- **Pose with the mouse.** Rings rotate joints (FK); arrows move hands, feet, hips and chest (IK) and the limb follows. Padlocks keep feet or hands planted while you move the rest. Face and finger posing, one-click hand gestures, a Pose mixer, Look at (the head and eyes follow a target you key over time).
-- **Animate on a timeline** at the bottom of the screen, with a shortcut bar above the 3D view: keys, Auto key, curves with presets and Bezier handles, clips you can move, loop, speed up, trim and blend, layers above them, a motion trail you drag in 3D, IK/FK over a range of frames to stop foot sliding.
-- **Paths anywhere in the region.** Drop waypoints in 3D (gizmo or exact distances) and walk, run, jump or fly through them, or record a route by just walking, with actions on keys 1 to 5. Long routes export as in-place animations plus a mover script.
-- **Import and convert** FBX, BVH and Collada motion from Mixamo, iClone / Character Creator, DAZ, Unreal and more onto the Second Life skeleton (fingers and face included), or start from your own full-permission animations.
-- **Export** a free `.anim` file, upload it to your inventory, or save the whole project. A user guide with step-by-step scenarios opens from the app.
+- the new Lua (SLua) script editor, on regions that allow it;
+- editing scripts in VS Code;
+- gamepad support (Game Control);
+- chat history across devices.
 
-<table>
-  <tr>
-    <td align="center"><img src="doc/mastergate/motionlab-pose.webp" width="420" alt="Motion Lab: posing with IK, a locked hand"/><br/><b>IK posing and locks</b></td>
-    <td align="center"><img src="doc/mastergate/motionlab-library.webp" width="420" alt="Motion Lab: the pose library"/><br/><b>Pose library</b></td>
-  </tr>
-  <tr>
-    <td align="center" colspan="2"><img src="doc/mastergate/motionlab-face.webp" width="420" alt="Motion Lab: face posing"/><br/><b>Face posing</b></td>
-  </tr>
-</table>
+Earlier versions are listed under [Releases](../../releases) and on the [download page](https://mastergate.io/viewer/#mgv-new).
 
-### Creator Lab: try your mesh on before you upload it
-
-<p align="center"><img src="doc/mastergate/creatorlab-drape.webp" width="860" alt="Creator Lab: a coat draped on the avatar"/></p>
-
-- **Your mesh on your avatar, before you upload it.** Load a `.dae`, `.fbx` or `.glb` garment and wear it locally; only you see it.
-- **Rig** clothes and accessories to the body you wear, with live placement, from a body maker's devkit or your own project file.
-- **Fix:** Make it fit, **Drape** (real cloth simulation with fabric presets: cotton, silk, denim, leather, stretch), weight copy and smoothing, a weight brush and Touch up tools.
-- **Check** before paying for an upload: upload checks and a stress test where your avatar takes 7 poses and the viewer shows where the body pokes through.
-- **Bodies:** make versions of the garment for other bodies, then upload.
-
-## What's new in 7.2.5
-
-- **Firestorm 7.2.5.** The viewer is now based on Firestorm 7.2.5, with all its fixes and features.
-- **Places** (new app): your landmarks as places, with the parcel picture, region, maturity rating, traffic and distance.
-  - Folders shown as picture mosaics, favorites, the teleport history, and the place you are in, saved in one tap.
-  - **Tidy up** finds exact copies, landmarks at the same spot and places that no longer exist.
-  - Share a landmark with a friend, someone nearby or any resident.
-- **Destinations**: a tab in Places with the places residents vote for through MasterGate Pulse. Ranked, by category, with the people there right now; teleport in one tap.
-- **AO in the Animations app.** Manage the whole AO from the phone: sets, states, order, cycling, sit options, and animations added straight from your library.
-- **A cleaner look.** Solid navigation bar, dark script dialogs and a cyan avatar loading cloud. The favorites bar is gone: Places keeps your landmarks.
-- **Lighter notifications.** No checks while the phone is open, and fewer while you are away.
-
-## MasterGate Viewer and Firestorm
+## Features
 
 Everything Firestorm does is still here. MasterGate Viewer adds:
 
@@ -79,7 +65,7 @@ Everything Firestorm does is still here. MasterGate Viewer adds:
 | Phone | – | **MG Phone** built in as a panel: no HUD to wear, no script memory, no screen space lost |
 | MasterGate account | – | signed in automatically at login; notifications appear as viewer toasts |
 | Voice calls | the call window | calls ring and run in the phone; contacts, nearby, recents and favorites |
-| Photography | snapshot floater | **Camera Pro**: framing guides, exposure, time of day, looks, an editor, posting to Photos |
+| Photography | snapshot floater | **Camera Pro**: framing guides, exposure, time of day, looks, posing, an editor, posting to Photos |
 | Textures & materials | inventory names | **a photo library** of your textures and PBR materials; preview, apply, edit, organize |
 | Animations | inventory names, AO floater | **a 3D stage** with a mannequin; playlists; the whole AO managed from the phone |
 | Clothing | inventory names | **Wardrobe**: picture cards and outfits, each item viewable in 3D before you wear it |
@@ -88,7 +74,7 @@ Everything Firestorm does is still here. MasterGate Viewer adds:
 | Making clothes | Local Mesh | **Creator Lab**: wear your mesh before upload, rig, fit, drape, weights, stress test, versions for other bodies |
 | Making mesh | an external 3D program, then the mesh uploader | **Mesh Lab**: modelling, sculpting, 3D painting, UVs, PBR materials, baking, land impact target, upload; optionally driven by your own Claude |
 | Apps | – | the MasterGate apps (Feeds, AvaTalk, Vortex, Photos, LandLord, Pulse BI, MasterAds, Wallet…) and an App Store |
-| Look | Firestorm skins | the dark MasterGate skin |
+| Look | Firestorm skins | **MasterGate Neo** (default) and **MasterGate Classic**, both dark and cyan |
 
 <table>
   <tr>
@@ -111,7 +97,56 @@ Everything Firestorm does is still here. MasterGate Viewer adds:
   </tr>
 </table>
 
-Phone pages never receive asset UUIDs: thumbnails and 3D views are rendered by the viewer. See the [privacy policy](https://mastergate.io/viewer/privacy/) for what the phone sends to mastergate.io.
+**Privacy.** Phone pages never receive asset UUIDs: the viewer renders thumbnails and 3D views itself. The [privacy policy](https://mastergate.io/viewer/privacy/) explains what the phone sends to mastergate.io.
+
+## Creator studios
+
+Three studios in the MG Phone that work directly in the 3D view. They are member apps: sign in with your MasterGate account to use them.
+
+### Mesh Lab: model mesh for Second Life in the viewer
+
+- **Model:** polygon editing (extrude, inset, bevel, loop cut, knife, bridge, spin, mirror), parametric parts (walls with openings, windows, doors, stairs, roofs, columns), curves (roads, pipes, rails, fences) and a modifier stack (array, mirror, bevel, solidify, boolean).
+- **Sculpt** with brushes, masks and voxel remesh; **paint** in 3D on layers with smart masks and decals.
+- **Texture:** UV unwrap and projectors, a PBR material library (your folders, Poly Haven, ambientCG), texture tools, and baking (ambient occlusion, worn edges, high to low poly).
+- **Second Life ready:** live land impact, a solver for a target land impact (LODs), physics shapes, an upload check, and upload of the mesh with its materials from the Ship workspace.
+- **Mesh Lab for Claude:** connect your own Claude (Claude Desktop) and it builds in Mesh Lab from a description or a photo.
+  - It works only on this computer (127.0.0.1, with a token).
+  - It cannot upload or spend L$: you press the upload buttons yourself.
+  - Install it from https://mastergate.io/viewer/claude/. Turn it off with the debug setting `MGMeshLabClaude`.
+
+### Motion Lab: an animation studio on your own avatar
+
+<p align="center"><img src="doc/mastergate/motionlab-path.webp" width="860" alt="Motion Lab: a path through waypoints with the motion trails of the hands and feet, and the timeline"/></p>
+
+- **Pose with the mouse:**
+  - rings rotate joints (FK), and arrows move hands, feet, hips and chest (IK) while the limb follows;
+  - padlocks keep feet or hands planted while you move the rest;
+  - face and finger posing, one-click hand gestures and a Pose mixer;
+  - Look at: the head and eyes follow a target that you key over time.
+- **Animate on a timeline:** keys, Auto key, curves with presets and Bezier handles, and clips you can move, loop, speed up, trim and blend, with layers above them. There is also a motion trail you drag in 3D, and IK/FK over a range of frames to stop foot sliding.
+- **Paths anywhere in the region:** walk, run, jump or fly through waypoints, or record a route by walking.
+- **Import and convert** FBX, BVH and Collada motion from Mixamo, iClone / Character Creator, DAZ, Unreal and more onto the Second Life skeleton, fingers and face included.
+- **Export** a free `.anim` file, upload it to your inventory, or save the whole project.
+
+<table>
+  <tr>
+    <td align="center"><img src="doc/mastergate/motionlab-pose.webp" width="420" alt="Motion Lab: posing with IK, a locked hand"/><br/><b>IK posing and locks</b></td>
+    <td align="center"><img src="doc/mastergate/motionlab-library.webp" width="420" alt="Motion Lab: the pose library"/><br/><b>Pose library</b></td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2"><img src="doc/mastergate/motionlab-face.webp" width="420" alt="Motion Lab: face posing"/><br/><b>Face posing</b></td>
+  </tr>
+</table>
+
+### Creator Lab: try your mesh on before you upload it
+
+<p align="center"><img src="doc/mastergate/creatorlab-drape.webp" width="860" alt="Creator Lab: a coat draped on the avatar"/></p>
+
+- **Wear it locally:** load a `.dae`, `.fbx` or `.glb` garment and wear it on your avatar; only you see it.
+- **Rig** clothes and accessories to the body you wear, with live placement, from a body maker's devkit or your own project file.
+- **Fix:** Make it fit; Drape, a real cloth simulation with fabric presets; weight copy and smoothing; a weight brush and Touch up tools.
+- **Check** before paying for an upload: upload checks, and a stress test in 7 poses that shows where the body pokes through.
+- **Bodies:** make versions of the garment for other bodies, then upload.
 
 ## Build apps for the MG Phone
 
@@ -119,7 +154,7 @@ Every app on the MG Phone is a web page, so anyone can build one. The same app r
 
 - **Any stack.** Plain HTML/JS, React, Vue or Svelte for the page; PHP, Node.js, Python, Go or no backend at all.
 - **The SDK** is one script. It signs the member in, so your app knows their name, avatar and id with one call.
-- **Storage and notifications.** A private key/value store per app and per member; notifications pushed to the member's phone.
+- **Storage and notifications.** A private key/value store per app and per member, and notifications pushed to the member's phone.
 - **In-world bridge.** Connect your app to the products members own in Second Life, as a clean app instead of a worn HUD.
 - **Sandbox, review, App Store.** Preview the app in a real phone, submit it for review, then publish it for every member.
 
@@ -140,13 +175,38 @@ Every app on the MG Phone is a web page, so anyone can build one. The same app r
 - Developer Portal (register an app, get an API key, live sandbox): **https://mastergate.io/developers**
 - Example app: **https://mastergate.io/developers/example**
 
-## Inside the viewer (for viewer developers)
+## For viewer developers
 
-- **Branch `mastergate/main`**, merged with Firestorm's release tag `Firestorm_Release_7.2.5.81788`.
-- **Where the MasterGate code is:** new files (`indra/newview/mg*.cpp`, `mg*.h`), or edits in Firestorm files marked `<MG>` … `</MG>`. Firestorm releases can therefore be merged in.
+### Repository layout
+
+- **Branch `mastergate/main`**, merged with Firestorm 7.4.0.83463 (preview code; Linden Lab viewer 26.5.1).
+- **Where the MasterGate code is:**
+  - new files: `indra/newview/mg*.cpp` and `mg*.h`, plus `indra/llwindow/mgwindowframe.*` and `indra/llui/llmenumega.h`;
+  - edits in Linden Lab or Firestorm files, marked `<MG>` … `</MG>`, so new Firestorm releases can be merged in.
+- **Skins:**
+  - `indra/newview/skins/mastergate_neo`: MasterGate Neo, the default;
+  - `indra/newview/skins/mastergate`: MasterGate Classic.
+  - A skin's XUI files replace the default ones; `textures.xml` and the strings are merged.
+  - Each skin other than Classic saves its own per-account toolbar layout (`toolbars_<skin>.xml`).
+- **Endpoints** are settings, not hard-coded: `MGPhoneURL` (the phone) and `MGPhoneAuthURL` (sign-in and notifications).
+- **Work in progress** stays behind a feature flag and is off in releases. One example is the Mesh Lab Rig workspace (`mgmeshrig.cpp`).
+
+### Interface (Neo)
+
+| File | What it does |
+|---|---|
+| `mgfloaterpalette.cpp`, `floater_mg_palette.xml` | Ctrl+K command palette: menu items, toolbar commands, favorite landmarks, friends |
+| `mgmegamenu.cpp`, `llui/llmenumega.h` | layout and background hooks in `LLMenuGL` that turn chosen top menus into multi-column panels |
+| `llwindow/mgwindowframe.cpp` | Windows own title bar (`MGNeoOwnTitleBar`): drag areas, window buttons, close with the usual quit confirmation |
+| `lltoolbarview.cpp` | focus mode (`MGNeoFocusMode`), per-skin toolbar files, the chat bar send button |
+| `lltoolbar.cpp` | toolbar `group_breaks`, `group_gap`, `accent_commands` and `button_accent` parameters |
+| `llstatusbar.cpp` | the top row: menus beside the navigation bar, bell, avatar pill, narrow-window fitting |
+
+### The MG Phone
+
 - **The phone panel** (`mgfloaterphone.cpp`, `floater_mg_phone.xml`) hosts the MG Phone web shell in a phone-shaped window and scales the page into it.
-- **The native bridge** is open only to the phone's own top document, so third-party apps use the SDK above.
-  - The page calls `MGOSNative.send(cmd, args)`, which returns a promise. It listens with `MGOSNative.on(fn)` for events pushed by the viewer.
+- **The native bridge** is open only to the phone's own top document. Third-party apps use the SDK above.
+  - The page calls `MGOSNative.send(cmd, args)`, which returns a promise, and listens with `MGOSNative.on(fn)` for events pushed by the viewer.
   - Each app module owns a command prefix:
 
 | File | Commands | App |
@@ -167,12 +227,11 @@ Every app on the MG Phone is a web page, so anyone can build one. The same app r
 | `mgmeshlabbridge.cpp` | local HTTP on 127.0.0.1 (token) | Mesh Lab for Claude: the bridge an MCP server calls (`mlab_ai` commands only) |
 | `mgphoneupdate.cpp` | `update_*` | in-viewer updates (Windows) |
 
-- **The interface skin** is `indra/newview/skins/mastergate`.
-- **Endpoints** are settings, not hard-coded: `MGPhoneURL` (the phone) and `MGPhoneAuthURL` (sign-in and notifications).
+Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md) for where code goes and the rules for the MG Phone.
 
 ## Building
 
-Follow Firestorm's build instructions for [Windows](doc/building_windows.md), [macOS](doc/building_macos.md) and [Linux](doc/building_linux.md), with the open-source configuration (OpenAL audio, no FMOD):
+Follow Firestorm's build instructions for [Windows](doc/building_windows.md), [macOS](doc/building_macos.md) and [Linux](doc/building_linux.md), with the open-source configuration (OpenAL audio, no FMOD, no KDU, no Havok):
 
 ```
 autobuild configure -A 64 -c ReleaseFS_open -- --chan Release --no-opensim
@@ -180,14 +239,17 @@ autobuild build -A 64 -c ReleaseFS_open --no-configure
 ```
 
 - Add `--package` to the configure options to produce the installer.
-- The version's last number comes from `indra/newview/MGV_REVISION.txt`.
-- [`.github/workflows/mastergate_build.yml`](.github/workflows/mastergate_build.yml) builds all three platforms on GitHub. A `mgv-<version>` tag also drafts a release.
+- The version is `indra/newview/VIEWER_VERSION_FS.txt` plus the revision in `indra/newview/MGV_REVISION.txt`.
+- [`.github/workflows/mastergate_build.yml`](.github/workflows/mastergate_build.yml) builds all three platforms on GitHub. A `mgv-<version>` tag also drafts a release with SHA-256 checksums.
 
 Self-compiled builds are not supported. Please use the official downloads.
 
 ## Support
 
-Open a ticket at **https://mastergate.io/m/ticket/add**, or use Help in the viewer. Please do not ask Linden Lab or the Firestorm team for help with MasterGate Viewer.
+- **Help and bug reports:** open a ticket at **https://mastergate.io/m/ticket/add**, or use Help in the viewer.
+- **Security issues:** use a ticket marked *Security*, and please do not publish the details before we have answered.
+
+Please do not ask Linden Lab or the Firestorm team for help with MasterGate Viewer.
 
 ## License and credits
 

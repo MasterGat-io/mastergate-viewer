@@ -32,6 +32,7 @@
 #endif
 
 #include "llviewermenu.h"
+#include "mgmegamenu.h" // <MG/>
 
 // linden library includes
 #include "indra_constants.h"
@@ -784,6 +785,8 @@ void init_menus()
     gDetachHUDAvatarMenu = gMenuHolder->getChild<LLMenuGL>("Avatar Detach HUD", true);
 
     gMenuBarView->createJumpKeys();
+
+    mg_install_mega_menus(gMenuBarView); // <MG/> wide World menu in the Neo skin
 
     // Let land based option enable when parcel changes
     gMenuParcelObserver = new LLMenuParcelObserver();
@@ -13075,6 +13078,13 @@ void initialize_menus()
 
     LLUICtrl::EnableCallbackRegistry::Registrar& enable = LLUICtrl::EnableCallbackRegistry::currentRegistrar();
     LLUICtrl::CommitCallbackRegistry::Registrar& commit = LLUICtrl::CommitCallbackRegistry::currentRegistrar();
+
+    // <MG> toolbar buttons that open MG Phone on one app (parameter: the app id)
+    commit.add("MGPhone.OpenApp", [](LLUICtrl*, const LLSD& param)
+    {
+        LLFloaterReg::showInstance("mg_phone", LLSD().with("dest", param.asString()), true);
+    });
+    // </MG>
 
     // Generic enable and visible
     // Don't prepend MenuName.Foo because these can be used in any menu.

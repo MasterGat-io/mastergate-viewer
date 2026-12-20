@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes" ?>
+<!-- MasterGate Neo skin: an icon-only side rail on the left (you / world / create / settings) and a
+     centered dock at the bottom (talk / move / find / quick settings / MG Phone). The lines between
+     groups come from group_breaks in widgets/toolbar.xml and toolbar_vertical.xml. A command can
+     sit on one toolbar only. -->
+<toolbars>
+    <right_toolbar
+     button_alignment="center"
+     button_display_mode="icons_only"
+     button_layout_style="none"/>
+    <bottom_toolbar
+     button_alignment="right"
+     button_display_mode="icons_only"
+     button_layout_style="none">
+     <command name="chat"/>
+     <command name="speak"/>
+     <command name="voice"/>
+     <command name="move"/>
+     <command name="view"/>
+     <command name="radar"/>
+     <command name="search"/>
+     <command name="minimap"/>
+     <command name="quickprefs"/>
+     <command name="mg_ao"/>
+     <command name="mg_phone"/>
+   </bottom_toolbar>
+   <left_toolbar
+    button_alignment="left"
+    button_display_mode="icons_only"
+    button_layout_style="none">
+    <command name="inventory"/>
+    <command name="appearance"/>
+    <command name="people"/>
+    <command name="destinations"/>
+    <command name="map"/>
+    <command name="snapshot"/>
+    <command name="build"/>
+    <command name="mg_meshlab"/>
+    <command name="mg_motionlab"/>
+    <command name="mg_bodystudio"/>
+    <command name="preferences"/>
+   </left_toolbar>
+</toolbars>

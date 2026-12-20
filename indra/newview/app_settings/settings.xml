@@ -15632,7 +15632,7 @@ Change of this parameter will affect the layout of buttons in notification toast
       <key>Type</key>
       <string>String</string>
       <key>Value</key>
-      <string>mastergate</string>
+      <string>mastergate_neo</string>
     </map>
     <key>SkinningSettingsFile</key>
     <map>
@@ -22463,7 +22463,7 @@ Change of this parameter will affect the layout of buttons in notification toast
       <key>Type</key>
       <string>String</string>
       <key>Value</key>
-      <string>MasterGate</string>
+      <string>MasterGate Neo</string>
     </map>
   <key>FSSkinCurrentThemeReadableName</key>
     <map>
@@ -28315,6 +28315,28 @@ Change of this parameter will affect the layout of buttons in notification toast
     <map>
       <key>Comment</key>
       <string>MasterGate: local bridge for Mesh Lab for Claude (MCP). Listens on 127.0.0.1 only, with a token in mg_claude_bridge.json; it cannot upload or spend L$. FALSE turns it off.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
+    <key>MGNeoFocusMode</key>
+    <map>
+      <key>Comment</key>
+      <string>MasterGate Neo skin: the dock, chat bar and side rail fade out a few seconds after the mouse leaves them; moving the mouse to the bottom or left edge brings them back.</string>
+      <key>Persist</key>
+      <integer>1</integer>
+      <key>Type</key>
+      <string>Boolean</string>
+      <key>Value</key>
+      <integer>1</integer>
+    </map>
+    <key>MGNeoOwnTitleBar</key>
+    <map>
+      <key>Comment</key>
+      <string>MasterGate Neo skin: hide the Windows title bar; the top row of the viewer holds the window buttons and moves the window.</string>
       <key>Persist</key>
       <integer>1</integer>
       <key>Type</key>

@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes" ?>
+<!-- MasterGate: Ctrl+K command palette (mgfloaterpalette.cpp) -->
+<floater
+ name="mg_palette"
+ title=""
+ single_instance="true"
+ reuse_instance="false"
+ can_close="false"
+ can_minimize="false"
+ can_resize="false"
+ can_tear_off="false"
+ can_dock="false"
+ header_height="0"
+ legacy_header_height="0"
+ bg_opaque_image="Window_NoTitle_Foreground"
+ bg_alpha_image="Window_NoTitle_Foreground"
+ background_opaque="true"
+ save_rect="false"
+ width="600"
+ height="440">
+  <icon
+   name="mg_palette_glass"
+   image_name="Search"
+   follows="left|top"
+   layout="topleft"
+   left="18"
+   top="18"
+   width="16"
+   height="16"
+   mouse_opaque="false" />
+  <line_editor
+   name="mg_palette_input"
+   follows="left|top|right"
+   layout="topleft"
+   left="42"
+   top="10"
+   right="-62"
+   height="32"
+   font="SansSerifMedium"
+   label="Search menus, buttons, places and friends"
+   max_length_chars="200"
+   select_on_focus="true"
+   background_image="transparent.j2c"
+   background_image_focused="transparent.j2c"
+   background_image_disabled="transparent.j2c" />
+  <text
+   name="mg_palette_esc"
+   follows="right|top"
+   layout="topleft"
+   right="-18"
+   top="17"
+   width="36"
+   height="16"
+   halign="right"
+   font="SansSerifSmall"
+   text_color="LabelDisabledColor"
+   mouse_opaque="false"
+   value="Esc" />
+  <view_border
+   name="mg_palette_line"
+   follows="left|top|right"
+   layout="topleft"
+   left="1"
+   right="-1"
+   top="50"
+   height="1"
+   bevel_style="none"
+   border_thickness="1" />
+  <scroll_list
+   name="mg_palette_list"
+   follows="all"
+   layout="topleft"
+   left="8"
+   right="-8"
+   top="56"
+   bottom="-34"
+   draw_heading="false"
+   draw_stripes="false"
+   has_border="false"
+   background_visible="false"
+   multi_select="false"
+   row_padding="12"
+   column_padding="8"
+   can_sort="false"
+   commit_on_keyboard_movement="false"
+   commit_on_selection_change="false">
+    <scroll_list.columns name="icon" width="22" />
+    <scroll_list.columns name="name" relative_width="0.5" />
+    <scroll_list.columns name="sub" dynamic_width="true" />
+    <scroll_list.columns name="key" width="96" />
+  </scroll_list>
+  <text
+   name="mg_palette_help"
+   follows="left|bottom|right"
+   layout="topleft"
+   left="18"
+   right="-18"
+   bottom="-10"
+   height="16"
+   font="SansSerifSmall"
+   text_color="LabelDisabledColor"
+   mouse_opaque="false"
+   value="Up / Down move     Enter run     Esc close" />
+</floater>

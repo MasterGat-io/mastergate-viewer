@@ -1,7 +1,7 @@
-## Firestorm Pull Request Checklist
-Thank you for contributing to the Phoenix Firestorm Project.
-We will endeavour to review your changes and accept/reject/request changes as soon as possible.
-Please read and follow the [Firestorm Pull Request Guidelines](https://github.com/firestormviewer/phoenix-firestorm/blob/master/CONTRIBUTING.md) to reduce the likelihood that we need to ask for "Bureaucratic" changes to make the code comply with our workflows.
+## MasterGate Viewer pull request
+Thank you for contributing to MasterGate Viewer. Pull requests go to `mastergate/main`.
+Please read [CONTRIBUTING.md](../CONTRIBUTING.md) first: where MasterGate code goes, the `<MG>` markers in upstream files and the rules for the MG Phone.
+Changes that belong in Firestorm itself are best sent to [Firestorm](https://github.com/FirestormViewer/phoenix-firestorm).
 
 ## What changed and why?
 

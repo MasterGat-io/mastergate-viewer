@@ -96,6 +96,7 @@ private:
     void onSelectUser();
     void onModeChange(const LLSD& original_value, const LLSD& new_value);
     void onModeChangeConfirm(const LLSD& original_value, const LLSD& new_value, const LLSD& notification, const LLSD& response);
+    void onSkinChange(LLUICtrl* ctrl); // <MG/>
     void onSelectServer();
     void onLocationSLURL();
     void onUsernameTextChanged();

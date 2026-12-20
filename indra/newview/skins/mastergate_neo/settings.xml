@@ -1,0 +1,92 @@
+<llsd>
+<!-- MasterGate Neo skin defaults (loaded as the "CurrentSkin" settings layer, before user settings). -->
+<map>
+    <key>InactiveFloaterTransparency</key>
+	<map>
+		<key>Comment</key>
+			<string>Transparency of inactive floaters (floaters that have no focus). MasterGate: opaque, so text stays readable.</string>
+		<key>Persist</key>
+			<integer>1</integer>
+		<key>Type</key>
+			<string>F32</string>
+		<key>Value</key>
+			<real>1.0</real>
+	</map>
+    <key>ActiveFloaterTransparency</key>
+	<map>
+		<key>Comment</key>
+			<string>Transparency of active floaters (floaters that have focus).</string>
+		<key>Persist</key>
+			<integer>1</integer>
+		<key>Type</key>
+			<string>F32</string>
+		<key>Value</key>
+			<real>1.0</real>
+	</map>
+    <key>FSCloudColorStart</key>
+	<map>
+		<key>Comment</key>
+			<string>Start color of the avatar loading/bakefail "cloud" particle effect. MasterGate: deep cyan (the alpha is forced by the viewer).</string>
+		<key>Persist</key>
+			<integer>1</integer>
+		<key>Type</key>
+			<string>Color4</string>
+		<key>Value</key>
+			<array>
+				<real>0.0</real>
+				<real>0.45</real>
+				<real>0.75</real>
+				<real>0.1</real>
+			</array>
+	</map>
+    <key>FSCloudColorEnd</key>
+	<map>
+		<key>Comment</key>
+			<string>End color of the avatar loading/bakefail "cloud" particle effect. MasterGate: brand cyan.</string>
+		<key>Persist</key>
+			<integer>1</integer>
+		<key>Type</key>
+			<string>Color4</string>
+		<key>Value</key>
+			<array>
+				<real>0.0</real>
+				<real>0.831</real>
+				<real>1.0</real>
+				<real>0.9</real>
+			</array>
+	</map>
+    <key>ShowMenuBarLocation</key>
+	<map>
+		<key>Comment</key>
+			<string>Show/Hide location info in the menu bar. MasterGate Neo: off, the location bar shows it once.</string>
+		<key>Persist</key>
+			<integer>1</integer>
+		<key>Type</key>
+			<string>Boolean</string>
+		<key>Value</key>
+			<integer>0</integer>
+	</map>
+    <key>ShowSearchTopBar</key>
+	<map>
+		<key>Comment</key>
+			<string>Show the search field in the navigation bar. MasterGate Neo: off, Search is in the dock and the menu row keeps room for the location box.</string>
+		<key>Persist</key>
+			<integer>1</integer>
+		<key>Type</key>
+			<string>Boolean</string>
+		<key>Value</key>
+			<integer>0</integer>
+	</map>
+    <key>MenuSearch</key>
+	<map>
+		<key>Comment</key>
+			<string>Show/hide 'Search menus' field. MasterGate Neo: off, the menu row keeps room for the location box.</string>
+		<key>Persist</key>
+			<integer>1</integer>
+		<key>Type</key>
+			<string>Boolean</string>
+		<key>Value</key>
+			<integer>0</integer>
+	</map>
+</map>
+</llsd>

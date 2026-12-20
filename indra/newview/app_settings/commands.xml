@@ -169,6 +169,42 @@
            is_running_function="Floater.IsOpen"
            is_running_parameters="mg_phone"
            />
+  <!-- <MG> shortcuts that open MG Phone on one creator app -->
+  <command name="mg_meshlab"
+           available_in_toybox="true"
+           icon="Command_MGMeshLab_Icon"
+           label_ref="Command_MGMeshLab_Label"
+           tooltip_ref="Command_MGMeshLab_Tooltip"
+           execute_function="MGPhone.OpenApp"
+           execute_parameters="com.mastergate.meshlab"
+           />
+  <command name="mg_motionlab"
+           available_in_toybox="true"
+           icon="Command_MGMotionLab_Icon"
+           label_ref="Command_MGMotionLab_Label"
+           tooltip_ref="Command_MGMotionLab_Tooltip"
+           execute_function="MGPhone.OpenApp"
+           execute_parameters="com.mastergate.animstudio"
+           />
+  <command name="mg_bodystudio"
+           available_in_toybox="true"
+           icon="Command_MGBodyStudio_Icon"
+           label_ref="Command_MGBodyStudio_Label"
+           tooltip_ref="Command_MGBodyStudio_Tooltip"
+           execute_function="MGPhone.OpenApp"
+           execute_parameters="com.mastergate.bodystudio"
+           />
+  <!-- <MG> the animation overrider as an on/off switch; its window stays on "animationoverride" -->
+  <command name="mg_ao"
+           available_in_toybox="true"
+           icon="ao_toggle_18"
+           label_ref="Command_MG_AO_Label"
+           tooltip_ref="Command_MG_AO_Tooltip"
+           execute_function="TogglePerAccountControl"
+           execute_parameters="UseAO"
+           is_running_function="CheckPerAccountControl"
+           is_running_parameters="UseAO"
+           />
   <command name="people"
            available_in_toybox="true"
            icon="Command_People_Icon"

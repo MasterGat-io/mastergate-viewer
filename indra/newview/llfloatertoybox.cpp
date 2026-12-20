@@ -111,6 +111,20 @@ void LLFloaterToybox::draw()
         mToolBar->enableCommand(id, command_not_present);
     }
 
+    // <MG> skins may put the buttons on a page in a scroll area: keep the page as big as the buttons
+    LLView* page = mToolBar->getParent();
+    if (page && page->getName() == "mg_toybox_page" && page->getParent())
+    {
+        const S32 width = page->getParent()->getRect().getWidth() - 18;
+        const S32 height = mToolBar->getRect().getHeight() + 8;
+        const LLRect rect = page->getRect();
+        if (rect.getWidth() != width || rect.getHeight() != height)
+        {
+            page->setShape(LLRect(rect.mLeft, rect.mTop, rect.mLeft + width, rect.mTop - height));
+        }
+    }
+    // </MG>
+
     LLFloater::draw();
 }
 

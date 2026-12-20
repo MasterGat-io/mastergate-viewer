@@ -1204,7 +1204,10 @@ void LLFavoritesBarCtrl::updateButtons(bool force_update)
             //mMoreTextBox->setRect(rect);
             //mMoreTextBox->setVisible(true);
             LLRect rect(mMoreCtrl->getRect());
-            rect.translate(getRect().mRight - rect.mRight - buttonHGap, 0);
+            // <MG> in our own coordinates, so a bar that does not start at the left edge works too
+            //rect.translate(getRect().mRight - rect.mRight - buttonHGap, 0);
+            rect.translate(getLocalRect().mRight - rect.mRight - buttonHGap, 0);
+            // </MG>
 
             addChild(mMoreCtrl);
             mMoreCtrl->setRect(rect);
@@ -1248,7 +1251,10 @@ LLButton* LLFavoritesBarCtrl::createButton(const LLPointer<LLViewerInventoryItem
     // do we have a place for next button + double buttonHGap + mMoreTextBox ?
     // <FS:Ansariel> Allow V3 and FS style favorites bar
     //if(curr_x + width + 2*button_x_delta +  mMoreTextBox->getRect().getWidth() > getRect().mRight )
-    if(curr_x + width + 2*button_x_delta +  mMoreCtrl->getRect().getWidth() > getRect().mRight )
+    // <MG> own coordinates, see the chevron placement
+    //if(curr_x + width + 2*button_x_delta +  mMoreCtrl->getRect().getWidth() > getRect().mRight )
+    if(curr_x + width + 2*button_x_delta +  mMoreCtrl->getRect().getWidth() > getLocalRect().mRight )
+    // </MG>
     // </FS:Ansariel>
     {
         return NULL;

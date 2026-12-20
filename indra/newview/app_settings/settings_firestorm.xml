@@ -79,7 +79,7 @@
     <key>Type</key>
     <string>String</string>
     <key>Value</key>
-    <string>mastergate</string>
+    <string>mastergate_neo</string>
   </map>
 
   <key>SkinCurrentTheme</key>
@@ -105,7 +105,7 @@
     <key>Type</key>
     <string>String</string>
     <key>Value</key>
-    <string>MasterGate</string>
+    <string>MasterGate Neo</string>
   </map>
 
   <key>FSSkinCurrentThemeReadableName</key>

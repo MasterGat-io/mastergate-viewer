@@ -52,7 +52,9 @@ FSNearbyChatControl::FSNearbyChatControl(const FSNearbyChatControl::Params& p) :
     mBackgroundPad(p.background_pad),
     mBgImage(p.background_image),
     mBgImageDisabled(p.background_image_disabled),
-    mBgImageFocused(p.background_image_focused)
+    mBgImageFocused(p.background_image_focused),
+    mHintText(p.hint_text),   // <MG/>
+    mHintColor(p.hint_color)  // <MG/>
 {
     //<FS:TS> FIRE-11373: Autoreplace doesn't work in nearby chat bar
     setAutoreplaceCallback(boost::bind(&LLAutoReplace::autoreplaceCallback, LLAutoReplace::getInstance(), _1, _2, _3, _4, _5));
@@ -142,6 +144,18 @@ void FSNearbyChatControl::draw()
     applyTextPadding();
     drawBackground();
     LLChatEntry::draw();
+
+    // <MG> hint while empty
+    if (!mHintText.empty() && !hasFocus() && getLength() == 0)
+    {
+        const LLFontGL* font = LLViewerChat::getChatFont();
+        // clipped to the field, with an ellipsis when it does not fit
+        const S32 max_pixels = llmax(0, getRect().getWidth() - mTextPadLeft - mTextPadRight - 12);
+        font->renderUTF8(mHintText, 0, (F32)(mTextPadLeft + 4), (F32)(getRect().getHeight() / 2),
+                         mHintColor.get() % getDrawContext().mAlpha, LLFontGL::LEFT, LLFontGL::VCENTER,
+                         LLFontGL::NORMAL, LLFontGL::NO_SHADOW, S32_MAX, max_pixels, nullptr, true);
+    }
+    // </MG>
 }
 
 void FSNearbyChatControl::setTextPadding(S32 left, S32 right)

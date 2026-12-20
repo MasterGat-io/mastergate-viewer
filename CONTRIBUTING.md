@@ -36,7 +36,8 @@ Pull requests go to the **`mastergate/main`** branch.
   ```
 
   A one-line change can use the short form: `bool keep = true; // <MG/> was false: ...`
-- **The interface skin** lives in `indra/newview/skins/mastergate`; the default skin's files stay as upstream.
+- **The interface skins** live in `indra/newview/skins/mastergate_neo` (MasterGate Neo, the default) and `indra/newview/skins/mastergate` (MasterGate Classic). A change for one look goes in that skin's folder; the default skin's files change only for what every skin needs (menu items, strings, new floaters), marked `<MG>` like code.
+- **Unfinished features** stay behind a feature flag, off in releases.
 
 ### Rules for the MG Phone
 

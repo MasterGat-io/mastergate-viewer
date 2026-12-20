@@ -31,6 +31,7 @@ set(llwindow_SOURCE_FILES
     llwindowheadless.cpp
     llwindowcallbacks.cpp
     llwindow.cpp
+    mgwindowframe.cpp # <MG/> own title bar
     )
 
 set(llwindow_HEADER_FILES
@@ -44,6 +45,7 @@ set(llwindow_HEADER_FILES
     llsdl.h
     llwindowheadless.h
     llwindowcallbacks.h
+    mgwindowframe.h # <MG/>
     )
 
 set(viewer_SOURCE_FILES

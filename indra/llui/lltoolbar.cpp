@@ -34,6 +34,7 @@
 #include "lltrans.h"
 #include "llinventory.h"
 #include "lliconctrl.h"
+#include "llrender2dutils.h" // <MG/>
 
 // uncomment this and remove the one in llui.cpp when there is an external reference to this translation unit
 // thanks, MSVC!
@@ -115,9 +116,42 @@ LLToolBar::Params::Params()
     button("button"),
     layout_style("layout_style",LLToolBarEnums::LAYOUT_STYLE_NONE),
     alignment("alignment",LLToolBarEnums::ALIGN_CENTER),
-    max_rows("max_rows", 0)
+    max_rows("max_rows", 0),
     // </FS:Zi>
+    // <MG>
+    group_breaks("group_breaks"),
+    accent_commands("accent_commands"),
+    group_gap("group_gap", 0),
+    group_line_length("group_line_length", 24),
+    group_line_color("group_line_color", LLColor4(1.f, 1.f, 1.f, 0.12f)),
+    button_accent("button_accent")
+    // </MG>
 {}
+
+// <MG> "a, b,c" -> {a, b, c}
+static std::set<std::string> mg_split_names(const std::string& list)
+{
+    std::set<std::string> names;
+    std::string cur;
+    for (char c : list + ",")
+    {
+        if (c == ',')
+        {
+            LLStringUtil::trim(cur);
+            if (!cur.empty())
+            {
+                names.insert(cur);
+            }
+            cur.clear();
+        }
+        else
+        {
+            cur += c;
+        }
+    }
+    return names;
+}
+// </MG>
 
 LLToolBar::LLToolBar(const LLToolBar::Params& p)
 :   LLUICtrl(p),
@@ -151,12 +185,20 @@ LLToolBar::LLToolBar(const LLToolBar::Params& p)
     mCenterPanel(nullptr),
     mLayoutStyle(p.layout_style),
     mAlignment(p.alignment),
-    mMaxRows(p.max_rows)
+    mMaxRows(p.max_rows),
     // </FS:Zi>
+    // <MG>
+    mGroupBreaks(mg_split_names(p.group_breaks)),
+    mAccentCommands(mg_split_names(p.accent_commands)),
+    mGroupGap(p.group_gap),
+    mGroupLineLength(p.group_line_length),
+    mGroupLineColor(p.group_line_color)
+    // </MG>
 {
     mButtonParams[LLToolBarEnums::BTNTYPE_ICONS_WITH_TEXT] = p.button_icon_and_text;
     mButtonParams[LLToolBarEnums::BTNTYPE_ICONS_ONLY] = p.button_icon;
     mButtonParams[LLToolBarEnums::BTNTYPE_TEXT_ONLY] = p.button;        // <FS:Zi> Add text only button
+    mAccentButtonParams = p.button_accent; // <MG/>
 }
 
 LLToolBar::~LLToolBar()
@@ -766,6 +808,7 @@ void LLToolBar::updateLayoutAsNeeded()
     LLRect panel_rect = mButtonPanel->getLocalRect();
 
     std::vector<LLToolBarButton*> buttons_in_row;
+    mGroupLines.clear(); // <MG/>
 
     // <FS:Zi> Add equalized and fill layout options
     S32 full_screen_width = max_length;
@@ -841,12 +884,25 @@ void LLToolBar::updateLayoutAsNeeded()
                             ? button->getRect().getHeight()
                             : button_clamped_width;
 
+        // <MG> room for a group line before this button (not at the start of a row)
+        S32 group_gap = 0;
+        if (mGroupGap > 0 && cur_start != row_pad_start
+            && mGroupBreaks.count(button->getName())) // buttons are named after their command
+        {
+            group_gap = mGroupGap;
+        }
+        // </MG>
+
         // wrap if needed
         if (mWrap
             && mLayoutStyle != LAYOUT_STYLE_FILL        // <FS:Zi> Don't wrap in fill layout mode
-            && row_running_length + button_length > max_length  // out of room...
+            // <MG>
+            // && row_running_length + button_length > max_length  // out of room...
+            && row_running_length + group_gap + button_length > max_length  // out of room...
+            // </MG>
             && cur_start != row_pad_start)                      // ...and not first button in row
         {
+            group_gap = 0; // <MG/> a new row needs no line
             if (orientation == LLLayoutStack::VERTICAL)
             {   // row girth (width in this case) is clamped to allowable button widths
                 max_row_girth = button->mWidthRange.clamp(max_row_girth);
@@ -862,6 +918,28 @@ void LLToolBar::updateLayoutAsNeeded()
             cur_row += max_row_girth + mPadBetween;
             max_row_girth = 0;
         }
+
+        // <MG> the line sits halfway between the previous button and this one. Lines are kept with
+        // y measured from the panel's top, since the panel is resized below and buttons follow its top.
+        if (group_gap > 0)
+        {
+            const S32 mid = row_running_length + (group_gap - mPadBetween) / 2;
+            const S32 len = llmin(mGroupLineLength, button_girth);
+            LLRect line;
+            if (orientation == LLLayoutStack::HORIZONTAL)
+            {
+                const S32 top = -cur_row - (button_girth - len) / 2;
+                line.setLeftTopAndSize(mid, top, 1, len);
+            }
+            else
+            {
+                line.setLeftTopAndSize(cur_row + (button_girth - len) / 2, -mid, len, 1);
+            }
+            mGroupLines.push_back(line);
+            row_running_length += group_gap;
+            cur_start = row_running_length;
+        }
+        // </MG>
 
         LLRect button_rect;
         if (orientation == LLLayoutStack::HORIZONTAL)
@@ -1042,6 +1120,22 @@ void LLToolBar::draw()
     }
 
     LLUICtrl::draw();
+
+    // <MG> group lines, over the button panel's background
+    if (!mGroupLines.empty() && mButtonPanel->getVisible())
+    {
+        const S32 panel_top = mButtonPanel->getRect().getHeight();
+        const LLColor4 color = mGroupLineColor.get() % getDrawContext().mAlpha;
+        for (const LLRect& line : mGroupLines)
+        {
+            LLRect in_panel(line.mLeft, line.mTop + panel_top, line.mRight, line.mBottom + panel_top);
+            LLRect here;
+            mButtonPanel->localRectToOtherView(in_panel, &here, this);
+            gl_rect_2d(here, color, true);
+        }
+    }
+    // </MG>
+
     if (mCaretIcon)
     {
         mCaretIcon->setVisible(false);
@@ -1142,7 +1236,17 @@ LLToolBarButton* LLToolBar::createButton(const LLCommandId& id)
     }
     // </FS:Zi>
     button_p.button_flash_enable = commandp->isFlashingAllowed();
-    button_p.overwriteFrom(mButtonParams[mButtonType]);
+    // <MG> accent commands keep their icon and label in every display mode but text only
+    // button_p.overwriteFrom(mButtonParams[mButtonType]);
+    if (mButtonType != BTNTYPE_TEXT_ONLY && mAccentCommands.count(commandp->name()))
+    {
+        button_p.overwriteFrom(mAccentButtonParams);
+    }
+    else
+    {
+        button_p.overwriteFrom(mButtonParams[mButtonType]);
+    }
+    // </MG>
     LLToolBarButton* button = LLUICtrlFactory::create<LLToolBarButton>(button_p);
 
     if (!mReadOnly)

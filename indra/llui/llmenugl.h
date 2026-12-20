@@ -127,6 +127,9 @@ public:
     void setLabel( const LLStringExplicit& label ) { mLabel = label; }
     std::string getLabel( void ) const { return mLabel.getString(); }
     virtual bool setLabelArg( const std::string& key, const LLStringExplicit& text );
+    // <MG> the shortcut as shown in the menu ("Ctrl+K"), empty if none
+    std::string getShortcutLabel() const { std::string st; appendAcceleratorString(st); return st; }
+    // </MG>
 
     // Get the parent menu for this item
     virtual class LLMenuGL* getMenu() const;

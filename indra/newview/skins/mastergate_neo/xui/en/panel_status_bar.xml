@@ -1,0 +1,600 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<!-- <MG> MasterGate Neo override of the default file. -->
+<panel
+ background_opaque="true"
+ background_visible="false"
+ bg_opaque_color="DkGray"
+ chrome="true"
+ follows="top|right"
+ height="30"
+ layout="topleft"
+ left="0"
+ mouse_opaque="false"
+ name="status"
+ tab_stop="false"
+ top="19"
+ width="1000">
+  <panel.string name="mg_maximize">Maximize</panel.string>
+  <panel.string name="mg_restore_down">Restore Down</panel.string>
+  <!-- icon
+    top="0"
+   scale_image="true"
+   follows="left|right|top|bottom"
+   height="44"
+   image_name="menu_bar.tga"
+   left="0"
+   width="1000" / -->
+
+   <panel
+    height="18"
+    left="500"
+    width="95"
+    top="6"
+    follows="left|top"
+    name="parcel_info_panel"
+    bg_visible="false"
+    background_opaque="false">
+  <icon
+    enabled="true"
+    follows="right|top"
+    height="18"
+    image_name="Parcel_VoiceNo_Dark"
+    name="voice_icon"
+    top="0"
+    left="16"
+    visible="true"
+    width="22"
+	scale_image="false"
+    />
+  <icon
+    follows="right|top"
+    height="18"
+    image_name="Parcel_FlyNo_Dark"
+    name="fly_icon"
+    top="0"
+    left="38"
+    visible="true"
+    width="22"
+	scale_image="false"
+    />
+  <icon
+    follows="right|top"
+    height="18"
+    image_name="Parcel_PushNo_Dark"
+    name="push_icon"
+    top="0"
+    left="60"
+    visible="true"
+    width="22"
+	scale_image="false"
+    />
+  <icon
+    follows="right|top"
+    height="18"
+    image_name="Parcel_BuildNo_Dark"
+    name="build_icon"
+    top="0"
+    left="82"
+    visible="true"
+    width="22"
+	scale_image="false"
+    />
+  <icon
+    follows="right|top"
+    height="18"
+    image_name="Parcel_ScriptsNo_Dark"
+    name="scripts_icon"
+    top="0"
+    left="104"
+    visible="true"
+    width="22"
+	scale_image="false"
+    />
+  <icon
+    follows="right|top"
+    height="18"
+    image_name="Parcel_SeeAVsOff_Dark"
+    name="see_avs_icon"
+    top="0"
+    left="126"
+    visible="true"
+    width="22"
+	scale_image="false"
+    />
+  <icon
+    follows="right|top"
+    height="18"
+    image_name="Pathfinding_Dirty_Light"
+    name="pathfinding_dirty_icon"
+    top="0"
+    left="148"
+    visible="true"
+    width="22"
+	scale_image="false"
+    />
+  <icon
+    follows="right|top"
+    height="18"
+    image_name="Pathfinding_Disabled_Light"
+    name="pathfinding_disabled_icon"
+    top="0"
+    left="170"
+    visible="true"
+    width="22"
+	scale_image="false"
+    />
+   <button
+    follows="right|top"
+    height="16"
+    hover_glow_amount="0.15"
+    image_disabled="Parcel_ForSale_Light"
+    image_disabled_selected="Parcel_ForSale_Light"
+    image_selected="Parcel_ForSale_Light"
+    image_unselected="Parcel_ForSale_Light"
+    left="192"
+    name="buy_land_btn"
+    top="2"
+    tool_tip="Parcel is for sale" 
+    width="16"/>
+  <icon
+    follows="right|top"
+    height="13"
+    image_name="Parcel_Health_Dark"
+    name="damage_icon"
+    top="4"
+    left="224"
+    visible="true"
+    width="14"
+	scale_image="false"
+    />
+  <text
+    follows="right|top"
+    font="SansSerifSmall"
+    halign="right"
+    height="18"
+    name="damage_text"
+    value="100%"
+    top="4"
+    left="238"
+    visible="true"
+    width="35"
+    />
+  <icon
+    follows="right|top"
+    height="16"
+    image_name="Statusbar_Script_Error"
+    name="scriptout"
+    top="1"
+    left="273"
+    visible="true"
+    width="16"
+	scale_image="false"
+    />
+     <!-- <FS:Zi> This text changes color when hovered over, implemented in llstatusbar.cpp
+                  Colors are defined in colors.xml as ParcelNormalColor and ParcelHoverColor -->
+     <text
+	   tool_tip="Name of land parcel on which you are standing. Click for About Land."
+       text_color="ParcelNormalColor"
+       follows="left|top|right"
+       height="16"
+       layout="topleft"
+       left="291"
+       length="1"
+       name="parcel_info_text"
+       top="2"
+       value="(loading...)"
+       type="string"
+       width="100"/>
+   </panel>
+
+    <panel.string
+     name="packet_loss_tooltip">
+        Packet Loss
+    </panel.string>
+    <panel.string
+     name="bandwidth_tooltip">
+        Bandwidth
+    </panel.string>
+    <panel.string
+     name="time_ampm">
+        [hour12, datetime, slt]:[min, datetime, slt]:[second, datetime, slt] [ampm, datetime, slt] [timezone,datetime, slt]
+    </panel.string>
+    <panel.string
+     name="time">
+        [hour, datetime, slt]:[min, datetime, slt] [timezone,datetime, slt]
+    </panel.string>
+    <panel.string
+     name="timeTooltip">
+        [weekday, datetime, slt], [day, datetime, slt] [month, datetime, slt] [year, datetime, slt]
+    </panel.string>
+	<panel.string
+     name="buycurrencylabel">
+        L$ [AMT]
+    </panel.string>
+    <!-- <FS:MJR> [FIRE-36776] - Add omnifilter to the top status bar -->
+    <panel
+      class="panel_omnifilter_controls"
+      height="18"
+      left="-678"
+      width="190"
+      top="6"
+      follows="right|top"
+      name="omnifilter_controls_panel"
+      visibility_control="OmnifilterControls"
+      background_opaque="true"
+      background_visible="true"
+      bg_opaque_color="MouseGray">
+        <check_box
+         name="enable_omnifilter"
+         layout="topleft"
+         follows="left|top"
+         height="18"
+         top="2"
+         left="3"
+         tool_tip="Enable Omnifilter"
+         control_name="OmnifilterEnabled"/>
+        <button
+         follows="left|top"
+         layout="topleft"
+         height="18"
+         hover_glow_amount="0.15"
+         image_disabled="omnifilter"
+         image_disabled_selected="omnifilter"
+         image_selected="omnifilter"
+         image_unselected="omnifilter"
+         left="18"
+         name="btn_show_omnifilter"
+         top="0"
+         tool_tip="Show Omnifilter"
+         is_toggle="true"
+         width="18">
+            <button.commit_callback
+                function="Floater.ToggleOrBringToFront"
+                parameter="omnifilter"/>
+        </button>
+        <combo_box
+         height="18"
+         layout="topleft"
+         left="36"
+         top="0"
+         follows="left|top"
+         name="cmb_omnifilter_rule_sets"
+         tool_tip="Choose the Omnifilter Rule Set to use."
+         width="150"/>
+    </panel>
+    <!-- </FS:MJR> [FIRE-36776] -->
+
+	<panel
+	 height="18"
+	 left="-481"
+	 top="6"
+	 width="120"
+	 follows="right|top"
+	 name="menu_search_panel"
+	 background_opaque="true"
+	 background_visible="true"
+	 bg_opaque_color="MouseGray">
+		<search_editor
+		 clear_button_visible="true"
+		 follows="left|top"
+		 height="18"
+		 label="Search Menus"
+		 layout="topleft"
+		 left="0"
+		 max_length_bytes="255"
+		 name="search_menu_edit"
+		 right="-1"
+		 text_pad_left="6"
+		 tool_tip="Type the search term you are interested in here. Results will be displayed for partial fulltext matches within the menu."
+		 top="0">
+			<search_button 
+			 top_pad="4"
+			 left_pad="4" 
+			 width="12"
+			 height="12" 
+			 image_unselected="Search"
+			 image_selected="Search"/>
+			<clear_button
+			 bottom="2"
+			 height="12"
+			 image_unselected="Icon_Close_Foreground"
+			 image_selected="Icon_Close_Press"
+			 pad_right="4"
+			 pad_left="4"
+			 width="12"/>
+		</search_editor>
+	</panel>
+
+  <!-- <MG> Neo status cluster, right to left: avatar pill, bell, wallet, time and media, FPS chip -->
+  <panel
+    height="18"
+    left="-252"
+    width="104"
+    top="6"
+    follows="right|top"
+    name="balance_bg"
+    visibility_control="FSShowCurrencyBalanceInStatusbar"
+    background_opaque="true"
+    background_visible="true"
+    bg_opaque_image="MG_Neo_Pill" bg_opaque_image_overlay="White">
+    <text
+     halign="center"
+     font="SansSerifSmallBold"
+     follows="left|right|top"
+     height="18"
+     left="8"
+     name="balance"
+     text_color="MgNeoIconHover"
+     text_readonly_color="MgNeoIconHover"
+     tool_tip="Click to refresh your L$ balance"
+     top="3"
+     wrap="false"
+     value="L$??"
+     width="50" />
+    <button
+     auto_resize="true"
+     halign="center"
+     font="SansSerifSmallBold"
+     follows="right|top"
+     image_hover_unselected="MG_Neo_Buy_Over"
+     image_unselected="MG_Neo_Buy_Off"
+     image_pressed="MG_Neo_Buy_Press"
+     height="16"
+     label="Buy"
+     label_color="MgNeoInk"
+     left="60"
+     label_shadow="false"
+     name="buyL"
+     pad_right="2"
+     tool_tip="Click to buy more L$"
+     top="1"
+     width="40" />
+  </panel>
+
+  <panel
+    height="20"
+    left="-508"
+    width="250"
+    top="5"
+    follows="right|top"
+    name="time_and_media_bg"
+    background_opaque="false"
+    background_visible="false"
+    bg_opaque_image="MG_Neo_Pill" bg_opaque_image_overlay="White">
+    <icon
+     follows="left|top"
+     height="20"
+     image_name="MG_Neo_FpsPill"
+     layout="topleft"
+     left="0"
+     top="0"
+     mouse_opaque="false"
+     name="mg_fps_pill"
+     width="64" />
+    <icon
+     follows="left|top"
+     height="6"
+     image_name="MG_Neo_FpsDot"
+     layout="topleft"
+     left="8"
+     top="7"
+     mouse_opaque="false"
+     name="mg_fps_dot"
+     width="6" />
+    <text
+     name="FPSText"
+     type="string"
+     font="Tabnum"
+     follows="left|top"
+     top="3"
+     left="14"
+     height="16"
+     width="48"
+     halign="center"
+     tool_tip="Frames per second (click to adjust limit)"
+     wrap="false">
+        200.0
+    </text>
+    <text
+     type="string"
+     font="Tabnum"
+     text_color="MgNeoIcon"
+     follows="left|top"
+     halign="center"
+     height="16"
+     h_pad="2"
+     top="3"
+     layout="topleft"
+     left="68"
+     name="TimeText"
+     tool_tip="Current time (Pacific)"
+     width="80">
+        24:00:00 AM PST
+    </text>
+    <button
+     follows="left|top"
+     height="16"
+     image_unselected="MG_Neo_St_Cam"
+     image_pressed="MG_Neo_St_Cam"
+     left_pad="4"
+     top="2"
+     name="presets_icon_camera"
+     width="18" />
+    <button
+     follows="left|top"
+     height="16"
+     image_unselected="MG_Neo_St_Monitor"
+     image_pressed="MG_Neo_St_Monitor"
+     left_pad="4"
+     top="2"
+     name="presets_icon_graphic"
+     width="18" />
+    <button
+     follows="left|top"
+     height="16"
+     image_selected="MG_Neo_St_Music"
+     image_unselected="MG_Neo_St_Pause"
+     image_pressed="MG_Neo_St_Pause_Press"
+     image_pressed_selected="MG_Neo_St_Music_Press"
+     is_toggle="true"
+     left_pad="3"
+     top="1"
+     name="stream_toggle_btn"
+     tool_tip="Start/Stop Parcel Audio Stream"
+     width="16" >
+    </button>
+    <button
+     follows="left|top"
+     height="16"
+     image_selected="MG_Neo_St_Film"
+     image_unselected="MG_Neo_St_Pause"
+     image_pressed="MG_Neo_St_Pause_Press"
+     image_pressed_selected="MG_Neo_St_Film_Press"
+     is_toggle="true"
+     left_pad="3"
+     top="1"
+     name="media_toggle_btn"
+     tool_tip="Start/Stop All Media (Music, Video, Web pages)"
+     width="16" >
+    </button>
+    <button
+     follows="left|top"
+     height="16"
+     image_selected="MG_Neo_St_Mute"
+     image_pressed="MG_Neo_St_Vol_Press"
+     image_unselected="MG_Neo_St_Vol"
+     image_pressed_selected="MG_Neo_St_Mute_Press"
+     is_toggle="true"
+     left_pad="4"
+     top="2"
+     name="volume_btn"
+     width="16" />
+  </panel>
+
+  <!-- notifications: the dot shows while there are unread ones (llstatusbar.cpp) -->
+  <button
+    follows="right|top"
+    height="26"
+    width="30"
+    left="-244"
+    top="2"
+    name="mg_bell"
+    label=""
+    tool_tip="Notifications"
+    image_unselected="transparent.j2c"
+    image_selected="MG_Neo_Icon_Press"
+    image_hover_unselected="MG_Neo_Icon_Over"
+    image_hover_selected="MG_Neo_Icon_Over"
+    image_pressed="MG_Neo_Icon_Press"
+    image_pressed_selected="MG_Neo_Icon_Press"
+    image_overlay="MG_Neo_Bell_Icon"
+    image_overlay_color="MgNeoIcon"
+    image_overlay_selected_color="MgNeoIconOn" />
+  <icon
+    follows="right|top"
+    height="8"
+    width="8"
+    left="-226"
+    top="5"
+    image_name="MG_Neo_BellDot"
+    mouse_opaque="false"
+    visible="false"
+    name="mg_bell_dot" />
+
+  <!-- you: opens your profile; the name and initial are set from code -->
+  <button
+    follows="right|top"
+    height="26"
+    width="100"
+    left="-210"
+    top="2"
+    name="mg_avatar_pill"
+    label=""
+    tool_tip="Your profile"
+    halign="left"
+    pad_left="32"
+    pad_right="10"
+    use_ellipses="true"
+    font="SansSerifSmall"
+    label_color="MgNeoIconHover"
+    label_shadow="false"
+    image_unselected="MG_Neo_Pill"
+    image_selected="MG_Neo_Pill"
+    image_hover_unselected="MG_Neo_Chip_Over"
+    image_hover_selected="MG_Neo_Chip_Over"
+    image_pressed="MG_Neo_Chip_Press"
+    image_pressed_selected="MG_Neo_Chip_Press" />
+  <icon
+    follows="right|top"
+    height="22"
+    width="22"
+    left="-208"
+    top="4"
+    image_name="MG_Neo_AvatarDot"
+    mouse_opaque="false"
+    name="mg_avatar_dot" />
+  <text
+    follows="right|top"
+    height="22"
+    width="22"
+    left="-208"
+    top="8"
+    halign="center"
+    font="SansSerifSmallBold"
+    text_color="MgNeoIconOn"
+    mouse_opaque="false"
+    name="mg_avatar_initial"
+    value="" />
+  <!-- <MG> own title bar: shown when the system one is off (llstatusbar.cpp) -->
+  <button
+    follows="right|top"
+    height="28"
+    width="32"
+    left="-100"
+    top="1"
+    name="mg_win_min"
+    label=""
+    tool_tip="Minimize"
+    image_unselected="transparent.j2c"
+    image_selected="transparent.j2c"
+    image_hover_unselected="MG_Neo_WinBtn_Over"
+    image_hover_selected="MG_Neo_WinBtn_Over"
+    image_pressed="MG_Neo_WinBtn_Press"
+    image_pressed_selected="MG_Neo_WinBtn_Press"
+    image_overlay="MG_Neo_Win_Min"
+    image_overlay_color="MgNeoIconHover" />
+  <button
+    follows="right|top"
+    height="28"
+    width="32"
+    left="-67"
+    top="1"
+    name="mg_win_max"
+    label=""
+    tool_tip="Maximize"
+    image_unselected="transparent.j2c"
+    image_selected="transparent.j2c"
+    image_hover_unselected="MG_Neo_WinBtn_Over"
+    image_hover_selected="MG_Neo_WinBtn_Over"
+    image_pressed="MG_Neo_WinBtn_Press"
+    image_pressed_selected="MG_Neo_WinBtn_Press"
+    image_overlay="MG_Neo_Win_Max"
+    image_overlay_color="MgNeoIconHover" />
+  <button
+    follows="right|top"
+    height="28"
+    width="32"
+    left="-34"
+    top="1"
+    name="mg_win_close"
+    label=""
+    tool_tip="Close"
+    image_unselected="transparent.j2c"
+    image_selected="transparent.j2c"
+    image_hover_unselected="MG_Neo_WinClose_Over"
+    image_hover_selected="MG_Neo_WinClose_Over"
+    image_pressed="MG_Neo_WinClose_Press"
+    image_pressed_selected="MG_Neo_WinClose_Press"
+    image_overlay="MG_Neo_Win_Close"
+    image_overlay_color="MgNeoIconHover" />
+</panel>

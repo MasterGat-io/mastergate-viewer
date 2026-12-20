@@ -982,6 +982,7 @@ bool LLAppViewer::init()
                 LLFile::remove(per_user_dir_glob + "teleport_history.xml");
                 LLFile::remove(per_user_dir_glob + "texture_list_last.xml");
                 LLFile::remove(per_user_dir_glob + "toolbars.xml");
+                LLFile::remove(per_user_dir_glob + "toolbars_mastergate_neo.xml"); // <MG/>
                 LLFile::remove(per_user_dir_glob + "typed_locations.xml");
                 LLFile::remove(per_user_dir_glob + "url_history.xml");
                 LLFile::remove(per_user_dir_glob + "volume_settings.xml");

@@ -39,6 +39,8 @@
 #include "linden_common.h"
 
 #include "llmenugl.h"
+#include "llmenumega.h" // <MG/>
+#include <map> // <MG/>
 
 #include "llgl.h"
 #include "llmath.h"
@@ -553,12 +555,12 @@ void LLMenuItemGL::draw( void )
                        LLFontGL::LEFT, LLFontGL::BOTTOM, LLFontGL::NORMAL, LLFontGL::NO_SHADOW, S32_MAX, S32_MAX, NULL, false );
         if( !mDrawAccelLabel.empty() )
         {
-            mFont->render( mDrawAccelLabel.getWString(), 0, (F32)getRect().mRight - (F32)RIGHT_PLAIN_PIXELS, y, color,
+            mFont->render( mDrawAccelLabel.getWString(), 0, (F32)getRect().getWidth() - (F32)RIGHT_PLAIN_PIXELS /* <MG/> local, items may not start at 0 */, y, color,
                            LLFontGL::RIGHT, LLFontGL::BOTTOM, LLFontGL::NORMAL, LLFontGL::NO_SHADOW, S32_MAX, S32_MAX, NULL, false );
         }
         if( !mDrawBranchLabel.empty() )
         {
-            mFont->render( mDrawBranchLabel.getWString(), 0, (F32)getRect().mRight - (F32)RIGHT_PAD_PIXELS, y, color,
+            mFont->render( mDrawBranchLabel.getWString(), 0, (F32)getRect().getWidth() - (F32)RIGHT_PAD_PIXELS /* <MG/> */, y, color,
                            LLFontGL::RIGHT, LLFontGL::BOTTOM, LLFontGL::NORMAL, LLFontGL::NO_SHADOW, S32_MAX, S32_MAX, NULL, false );
         }
     }
@@ -1312,7 +1314,7 @@ void LLMenuItemBranchGL::openMenu()
 
         LLRect branch_rect = branch->getRect();
         // calculate root-view relative position for branch menu
-        S32 left = getRect().mRight;
+        S32 left = getRect().getWidth(); // <MG/> local right edge, items may not start at 0
         S32 top = getRect().mTop - getRect().mBottom;
 
         localPointToOtherView(left, top, &left, &top, branch->getParent());
@@ -1857,8 +1859,51 @@ void LLMenuGL::initFromParams(const LLMenuGL::Params& p)
 }
 
 // Destroys the object
+// <MG> custom layout hooks, by menu
+namespace
+{
+    struct MegaHooks
+    {
+        std::function<void(LLMenuGL*)> layout;
+        std::function<bool(LLMenuGL*)> background;
+    };
+    std::map<const LLMenuGL*, MegaHooks>& mega_hooks()
+    {
+        static std::map<const LLMenuGL*, MegaHooks> hooks;
+        return hooks;
+    }
+    const MegaHooks* find_mega(const LLMenuGL* menu)
+    {
+        auto& hooks = mega_hooks();
+        if (hooks.empty())
+        {
+            return nullptr;
+        }
+        auto it = hooks.find(menu);
+        return it == hooks.end() ? nullptr : &it->second;
+    }
+}
+
+void LLMenuMega::set(LLMenuGL* menu, std::function<void(LLMenuGL*)> layout, std::function<bool(LLMenuGL*)> background)
+{
+    if (!layout && !background)
+    {
+        mega_hooks().erase(menu);
+    }
+    else
+    {
+        mega_hooks()[menu] = { layout, background };
+    }
+    if (menu)
+    {
+        menu->needsArrange();
+    }
+}
+// </MG>
+
 LLMenuGL::~LLMenuGL( void )
 {
+    mega_hooks().erase(this); // <MG/>
     // delete the branch, as it might not be in view hierarchy
     // leave the menu, because it is always in view hierarchy
     delete mSpilloverBranch;
@@ -2216,6 +2261,7 @@ void LLMenuGL::arrange( void )
                 {
                     if (!getTornOff()
                         && !mScrollable
+                        && !find_mega(this) // <MG/> laid out in columns, never too tall
                         && *item_iter != mSpilloverBranch
                         && height + (*item_iter)->getNominalHeight() > max_height - spillover_item_height)
                     {
@@ -2441,6 +2487,12 @@ void LLMenuGL::arrange( void )
             }
         }
 
+        // <MG> a menu with a custom layout places its own items
+        if (const MegaHooks* mega = find_mega(this); mega && mega->layout && !mHorizontalLayout)
+        {
+            mega->layout(this);
+        }
+        // </MG>
 
         if (getTornOff())
         {
@@ -3279,6 +3331,13 @@ void LLMenuGL::draw( void )
         arrange();
         mNeedsArrange = false;
     }
+    // <MG> a menu with its own background draws it, then its items
+    if (const MegaHooks* mega = find_mega(this); mega && mega->background && mega->background(this))
+    {
+        LLView::draw();
+        return;
+    }
+    // </MG>
     if (mDropShadowed && !mTornOff)
     {
         static LLUIColor color_drop_shadow = LLUIColorTable::instance().getColor("ColorDropShadow");

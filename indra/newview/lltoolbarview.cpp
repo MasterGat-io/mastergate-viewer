@@ -48,6 +48,10 @@
 
 #include "fscommon.h"
 #include "quickprefs.h"
+#include "fsnearbychatcontrol.h" // <MG/>
+#include "llfocusmgr.h" // <MG/>
+#include "llmenugl.h" // <MG/>
+#include "lllineeditor.h" // <MG/>
 
 LLToolBarView* gToolBarView = NULL;
 
@@ -131,8 +135,220 @@ bool LLToolBarView::postBuild()
     // <FS:Ansariel> Member variable needed for console chat bottom offset
     mBottomChatStack = findChild<LLView>("bottom_chat_stack");
 
+    // <MG> skins may give the chat bar a send button: it says what is typed, like Enter
+    if (LLButton* send = findChild<LLButton>("mg_chat_send"))
+    {
+        send->setCommitCallback([this](LLUICtrl*, const LLSD&)
+        {
+            if (FSNearbyChatControl* bar = findChild<FSNearbyChatControl>("default_chat_bar"))
+            {
+                if (bar->getLength() > 0)
+                {
+                    bar->handleKeyHere(KEY_RETURN, MASK_NONE);
+                }
+            }
+        });
+    }
+
+    // <MG> focus mode (skins that have the overlay): what fades, and the hint shown instead
+    mMgFocusOverlay = findChild<LLView>("mg_focus_overlay");
+    if (mMgFocusOverlay)
+    {
+        mMgFocusPill = mMgFocusOverlay->findChild<LLView>("mg_focus_pill");
+        mMgFocusHint = mMgFocusOverlay->findChild<LLView>("mg_focus_hint");
+        mMgFocusHandle = mMgFocusOverlay->findChild<LLView>("mg_focus_handle");
+        mMgFocusOverlay->setVisible(false);
+        static const char* fading[] = { "toolbar_left", "mg_rail_bg", "mg_rail_customise",
+                                        "chat_bar_stand_fly_stack", "toolbar_bottom", "toolbar_right" };
+        for (const char* name : fading)
+        {
+            if (LLView* v = findChild<LLView>(name))
+            {
+                mMgFocusViews.push_back(v);
+            }
+        }
+        LL_DEBUGS("MGFocus") << "focus mode overlay found, " << mMgFocusViews.size() << " bars fade" << LL_ENDL;
+    }
+    // </MG>
+
     return true;
 }
+
+// <MG> focus mode
+void LLToolBarView::mgSetDockHidden(bool hidden)
+{
+    mMgDockHidden = hidden;
+    for (LLView* v : mMgFocusViews)
+    {
+        v->setVisible(!hidden);
+    }
+    if (mMgFocusOverlay)
+    {
+        mMgFocusOverlay->setVisible(hidden);
+    }
+}
+
+void LLToolBarView::mgUpdateFocusMode()
+{
+    static LLCachedControl<bool> focus_mode(gSavedSettings, "MGNeoFocusMode", false);
+    if (!mMgFocusOverlay)
+    {
+        return;
+    }
+    if (!focus_mode || !mShowToolbars)
+    {
+        // mode off, or mouselook (the toolbars are hidden anyway): everything as usual
+        mMgFocusAlpha = 1.f;
+        mMgFocusIdle.reset();
+        if (mMgDockHidden)
+        {
+            mgSetDockHidden(false);
+        }
+        return;
+    }
+
+    constexpr S32 BAND = 40;        // bottom band that brings the dock back
+    constexpr S32 RAIL_BAND = 24;   // same along the left edge
+    constexpr F32 IDLE = 4.f;       // seconds before it fades
+    constexpr F32 FADE = 0.35f;     // seconds the fade takes
+
+    S32 mx = 0, my = 0;
+    LLUI::getInstance()->getMousePositionLocal(this, &mx, &my);
+    const bool inside = getLocalRect().pointInRect(mx, my);
+
+    bool keep = false;
+    if (inside)
+    {
+        bool over_pill = false;
+        if (mMgFocusPill && mMgDockHidden)
+        {
+            LLRect pill;
+            mMgFocusPill->localRectToOtherView(mMgFocusPill->getLocalRect(), &pill, this);
+            over_pill = pill.pointInRect(mx, my);
+        }
+        keep = !over_pill && (my < BAND || mx < RAIL_BAND);
+    }
+    if (!keep && !mMgDockHidden && inside)
+    {
+        // over one of the bars
+        for (LLView* v : mMgFocusViews)
+        {
+            if (!v->getVisible() || !v->isInVisibleChain())
+            {
+                continue;
+            }
+            LLRect r;
+            v->localRectToOtherView(v->getLocalRect(), &r, this);
+            if (r.pointInRect(mx, my))
+            {
+                keep = true;
+                break;
+            }
+        }
+    }
+    const char* why = keep ? "mouse" : "";
+    // the chat bar keeps the keyboard focus after clicks in-world, so focus alone does not
+    // count: only a focus change (Enter to chat) or text being typed keeps the bars
+    LLView* focus = dynamic_cast<LLView*>(gFocusMgr.getKeyboardFocus());
+    if (focus != mMgLastFocus)
+    {
+        mMgLastFocus = focus;
+        if (focus && focus->hasAncestor(this))
+        {
+            keep = true;
+            why = "focus";
+        }
+    }
+    if (!keep)
+    {
+        if (LLLineEditor* line = dynamic_cast<LLLineEditor*>(focus); line && line->hasAncestor(this) && line->getLength() > 0)
+        {
+            keep = true;
+            why = "typing";
+        }
+        else if (LLMenuGL::sMenuContainer && LLMenuGL::sMenuContainer->hasVisibleMenu())
+        {
+            keep = true;
+            why = "menu";
+        }
+        else if (isToolDragged())
+        {
+            keep = true;
+            why = "drag";
+        }
+    }
+    if (mMgFocusWhy != why)
+    {
+        mMgFocusWhy = why;
+        LL_DEBUGS("MGFocus") << "focus mode: " << (keep ? why : "idle") << LL_ENDL;
+    }
+
+    if (keep)
+    {
+        mMgFocusIdle.reset();
+        mMgFocusAlpha = 1.f;
+        if (mMgDockHidden)
+        {
+            mgSetDockHidden(false);
+        }
+    }
+    else if (!mMgDockHidden && mMgFocusIdle.getElapsedTimeF32() > IDLE)
+    {
+        mMgFocusAlpha -= LLFrameTimer::getFrameDeltaTimeF32() / FADE;
+        if (mMgFocusAlpha <= 0.f)
+        {
+            mMgFocusAlpha = 1.f;
+            mgSetDockHidden(true);
+        }
+    }
+
+    if (mMgDockHidden)
+    {
+        // hint and handle centred over the bottom edge, the pill in the corner
+        const S32 w = getRect().getWidth();
+        if (mMgFocusHandle)
+        {
+            LLRect r = mMgFocusHandle->getRect();
+            r.setOriginAndSize((w - r.getWidth()) / 2, 10, r.getWidth(), r.getHeight());
+            mMgFocusHandle->setRect(r);
+        }
+        if (mMgFocusHint)
+        {
+            LLRect r = mMgFocusHint->getRect();
+            r.setOriginAndSize((w - r.getWidth()) / 2, 22, r.getWidth(), r.getHeight());
+            mMgFocusHint->setRect(r);
+        }
+        if (mMgFocusPill)
+        {
+            LLRect r = mMgFocusPill->getRect();
+            r.setOriginAndSize(w - r.getWidth() - 12, 10, r.getWidth(), r.getHeight());
+            mMgFocusPill->setRect(r);
+        }
+        // the hint sits over the world only: a window over it hides it
+        if (mMgFocusHint && mMgFocusHandle && gFloaterView)
+        {
+            LLRect hint = mMgFocusHint->getRect();
+            hint.unionWith(mMgFocusHandle->getRect());
+            bool covered = false;
+            for (LLView* v : *gFloaterView->getChildList())
+            {
+                if (v->getVisible())
+                {
+                    LLRect r;
+                    v->localRectToOtherView(v->getLocalRect(), &r, mMgFocusOverlay);
+                    if (r.overlaps(hint))
+                    {
+                        covered = true;
+                        break;
+                    }
+                }
+            }
+            mMgFocusHint->setVisible(!covered);
+            mMgFocusHandle->setVisible(!covered);
+        }
+    }
+}
+// </MG>
 
 S32 LLToolBarView::hasCommand(const LLCommandId& commandId) const
 {
@@ -224,13 +440,26 @@ bool LLToolBarView::addCommandInternal(const LLCommandId& command, LLToolBar* to
     return true;
 }
 
+// <MG> Each skin other than the classic MasterGate skin keeps its own saved toolbar layout,
+// so switching skins shows that skin's default layout instead of the other skin's saved one.
+static std::string mg_user_toolbars_file()
+{
+    const std::string skin = gSavedSettings.getString("SkinCurrent");
+    if (skin.empty() || skin == "mastergate" || skin == "default")
+    {
+        return "toolbars.xml";
+    }
+    return "toolbars_" + skin + ".xml";
+}
+// </MG>
+
 bool LLToolBarView::loadToolbars(bool force_default)
 {
     LLToolBarView::ToolbarSet toolbar_set;
     bool err = false;
 
     // Load the toolbars.xml file
-    std::string toolbar_file = gDirUtilp->getExpandedFilename(LL_PATH_PER_SL_ACCOUNT, "toolbars.xml");
+    std::string toolbar_file = gDirUtilp->getExpandedFilename(LL_PATH_PER_SL_ACCOUNT, mg_user_toolbars_file()); // <MG/>
     if (force_default)
     {
         toolbar_file = gDirUtilp->getExpandedFilename(LL_PATH_TOP_SKIN, "toolbars.xml"); // FS:AO - Look in skin directory, not settings
@@ -485,7 +714,7 @@ void LLToolBarView::saveToolbars() const
     // Write the resulting XML to file
     if(!output_node->isNull())
     {
-        const std::string& filename = gDirUtilp->getExpandedFilename(LL_PATH_PER_SL_ACCOUNT, "toolbars.xml");
+        const std::string& filename = gDirUtilp->getExpandedFilename(LL_PATH_PER_SL_ACCOUNT, mg_user_toolbars_file()); // <MG/>
         LLFILE *fp = LLFile::fopen(filename, LLFILE_MODE("w"));
         if (fp != NULL)
         {
@@ -633,6 +862,7 @@ void LLToolBarView::draw()
 {
     LLRect toolbar_rects[LLToolBarEnums::TOOLBAR_COUNT];
 
+
     for (S32 i = LLToolBarEnums::TOOLBAR_FIRST; i <= LLToolBarEnums::TOOLBAR_LAST; i++)
     {
         if (mToolbars[i])
@@ -673,6 +903,15 @@ void LLToolBarView::draw()
         }
     }
 
+    // <MG> focus mode fades the bars before hiding them
+    mgUpdateFocusMode();
+    if (mMgFocusAlpha < 1.f)
+    {
+        LLViewDrawContext context(llclamp(mMgFocusAlpha, 0.f, 1.f));
+        LLUICtrl::draw();
+        return;
+    }
+    // </MG>
     LLUICtrl::draw();
 }
 

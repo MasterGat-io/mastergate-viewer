@@ -356,6 +356,18 @@
          function="Edit.EnableHoverHeight"/>
       </menu_item_call>
 
+      <!-- <MG> the window behind the dock's AO switch -->
+      <menu_item_check
+       label="Animation Overrider..."
+       name="MG Animation Overrider">
+        <menu_item_check.on_check
+         function="Floater.Visible"
+         parameter="animation_overrider" />
+        <menu_item_check.on_click
+         function="Floater.Toggle"
+         parameter="animation_overrider" />
+      </menu_item_check>
+
 		<menu
 		 create_jump_keys="true"
 		 label="Movement"
@@ -479,7 +491,7 @@
 		<menu_item_check
 		 label="Camera Controls"
 		 name="Camera Controls"
-		 shortcut="control|K">
+		 shortcut="control|shift|K"> <!-- <MG/> Ctrl+K is the command palette -->
 			<menu_item_check.on_check
 			 function="View.CheckCameraFloater" />
 			<menu_item_check.on_click
@@ -1680,6 +1692,16 @@
 			 name="photo_and_video"
 			 label="Photo and Video"
 			 tear_off="true">
+				<!-- <MG> MasterGate Neo: the dock and side rail fade out when the mouse leaves them -->
+				<menu_item_check
+				label="Focus Mode (auto-hide dock)"
+				name="MG Focus Mode">
+					<menu_item_check.on_check
+					control="MGNeoFocusMode" />
+					<menu_item_check.on_click
+					function="ToggleControl"
+					parameter="MGNeoFocusMode" />
+				</menu_item_check>
 				<menu_item_call
 				label="Phototools"
 				name="phototools_item_call"
@@ -2760,6 +2782,17 @@
      name="Help"
      tear_off="true"
      visible="true">
+        <!-- <MG> command palette -->
+        <menu_item_call
+         label="Find a command..."
+         name="MG Command Palette"
+         shortcut="control|K">
+          <menu_item_call.on_click
+           function="Floater.ToggleOrBringToFront"
+           parameter="mg_palette" />
+        </menu_item_call>
+        <menu_item_separator />
+        <!-- </MG> -->
         <menu_item_check
          label="Enable Viewer UI Hints"
          name="Enable Hints">

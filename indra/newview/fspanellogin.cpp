@@ -220,6 +220,14 @@ FSPanelLogin::FSPanelLogin(const LLRect &rect,
     mode_combo.setValue(gSavedSettings.getString("SessionSettingsFile"));
     mode_combo.setCommitCallback(boost::bind(&FSPanelLogin::onModeChange, this, getChild<LLUICtrl>("mode_combo")->getValue(), _2));
 
+    // <MG> Look (skin) picker on the login sidebar; only the MasterGate skins have it.
+    if (LLUICtrl* skin_combo = findChild<LLUICtrl>("skin_combo"))
+    {
+        skin_combo->setValue(gSavedSettings.getString("SkinCurrent"));
+        skin_combo->setCommitCallback(boost::bind(&FSPanelLogin::onSkinChange, this, skin_combo));
+    }
+    // </MG>
+
     LLLineEditor* password_edit(getChild<LLLineEditor>("password_edit"));
     password_edit->setKeystrokeCallback(onPassKey, this);
     // STEAM-14: When user presses Enter with this field in focus, initiate login
@@ -1801,6 +1809,33 @@ void FSPanelLogin::onModeChange(const LLSD& original_value, const LLSD& new_valu
         LLNotificationsUtil::add("ModeChange", LLSD(), LLSD(), boost::bind(&FSPanelLogin::onModeChangeConfirm, this, original_value, new_value, _1, _2));
     }
 }
+
+// <MG> Skin picker: the choice is saved at once and applies at the next start.
+void FSPanelLogin::onSkinChange(LLUICtrl* ctrl)
+{
+    LLComboBox* combo = dynamic_cast<LLComboBox*>(ctrl);
+    if (!combo)
+    {
+        return;
+    }
+    const std::string folder = combo->getValue().asString();
+    if (folder.empty() || folder == gSavedSettings.getString("SkinCurrent"))
+    {
+        return;
+    }
+    gSavedSettings.setString("SkinCurrent", folder);
+    gSavedSettings.setString("FSSkinCurrentReadableName", combo->getSelectedItemLabel());
+    gSavedSettings.setString("SkinCurrentTheme", "");
+    gSavedSettings.setString("FSSkinCurrentThemeReadableName", "Dark");
+    LLNotificationsUtil::add("ChangeSkin", LLSD(), LLSD(), [](const LLSD& notification, const LLSD& response)
+    {
+        if (LLNotificationsUtil::getSelectedOption(notification, response) == 0)
+        {
+            LLAppViewer::instance()->requestQuit();
+        }
+    });
+}
+// </MG>
 
 void FSPanelLogin::onModeChangeConfirm(const LLSD& original_value, const LLSD& new_value, const LLSD& notification, const LLSD& response)
 {

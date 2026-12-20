@@ -26,6 +26,7 @@
 
 #include "llviewerprecompiledheaders.h"
 #include "llpanelmaininventory.h"
+#include "llfloater.h" // <MG/>
 
 #include "llagent.h"
 #include "llagentbenefits.h"
@@ -1547,6 +1548,27 @@ void LLPanelMainInventory::updateItemcountText()
         args["[CATEGORIES]"] = category_str;
         mCounterCtrl->setToolTipArgs(args);
         // </FS:Ansariel>
+
+        // <MG> skins can show the count in the window header too
+        if (hasString("mg_header_count"))
+        {
+            LLFloater* floater = getParentByType<LLFloater>();
+            LLView* header_count = floater ? floater->findChildView("mg_header_count", false) : nullptr;
+            if (LLUICtrl* ctrl = dynamic_cast<LLUICtrl*>(header_count))
+            {
+                ctrl->setValue(getString("mg_header_count", string_args));
+                // in the title row, left of the title bar buttons
+                const LLRect& fr = floater->getRect();
+                const S32 h = ctrl->getRect().getHeight(), w = ctrl->getRect().getWidth();
+                const S32 top = fr.getHeight() - (floater->getHeaderHeight() - h) / 2;
+                const LLRect want(fr.getWidth() - 84 - w, top, fr.getWidth() - 84, top - h);
+                if (ctrl->getRect() != want)
+                {
+                    ctrl->setRect(want);
+                }
+            }
+        }
+        // </MG>
     }
 }
 

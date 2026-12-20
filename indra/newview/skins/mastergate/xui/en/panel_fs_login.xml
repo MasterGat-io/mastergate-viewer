@@ -446,6 +446,48 @@
         </combo_box>
       </layout_panel>
 
+      <!-- <MG> Look (skin) picker: applies at the next start. -->
+      <layout_panel
+        auto_resize="false"
+        name="skin_panel"
+        layout="topleft"
+        height="64"
+        width="252"
+        visible="true">
+        <text
+          follows="left|top"
+          font="SansSerifSmall"
+          text_color="0.588 0.588 0.588 1"
+          height="16"
+          name="skin_text"
+          left="0"
+          top="4"
+          width="252">
+          Look
+        </text>
+        <combo_box
+          follows="left|top"
+          left="0"
+          top_pad="4"
+          height="32"
+          max_chars="128"
+          tool_tip="Choose the viewer look. It applies the next time you start the viewer."
+          name="skin_combo"
+          width="252"
+          combo_button.scale_image="true">
+          <combo_box.drop_down_button
+            font="SansSerifLarge"/>
+          <combo_box.item
+            label="MasterGate Neo"
+            name="mastergate_neo"
+            value="mastergate_neo" />
+          <combo_box.item
+            label="MasterGate Classic"
+            name="mastergate"
+            value="mastergate" />
+        </combo_box>
+      </layout_panel>
+
       <layout_panel
         auto_resize="true"
         name="sidebar_filler"

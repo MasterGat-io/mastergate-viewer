@@ -367,6 +367,20 @@ private:
     LLPanel*                mTimeMediaPanel;
     LLPanel*                mOmnifilterPanel;
 
+    // <MG> navigation bar spacers in the menu row (see refresh())
+    class LLLayoutPanel*    mMgMenuSpacer = nullptr;
+    class LLLayoutPanel*    mMgStatusSpacer = nullptr;
+    bool                    mMgSpacersLooked = false;
+    // bell and avatar pill (only in skins that have them)
+    LLButton*               mMgBell = nullptr;
+    LLView*                 mMgBellDot = nullptr;
+    LLButton*               mMgAvatarPill = nullptr;
+    LLTextBox*              mMgAvatarInitial = nullptr;
+    LLFrameTimer            mMgClusterTimer;
+    std::string             mMgAvatarName;
+    void                    updateMgCluster();
+    // </MG>
+
     boost::signals2::connection mParcelPropsCtrlConnection;
     boost::signals2::connection mShowCoordsCtrlConnection;
     boost::signals2::connection mParcelMgrConnection;
