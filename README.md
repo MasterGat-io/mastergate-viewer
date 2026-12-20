@@ -23,7 +23,7 @@ MasterGate Viewer is made by [MasterGate](https://mastergate.io) and based on [F
 |---|---|
 | **Windows** | Windows 10 / 11, 64-bit |
 | **macOS** | macOS 11 or later, Apple Silicon or Intel (signed and notarized by Apple) |
-| **Linux** | 64-bit, glibc 2.35 or later (e.g. Ubuntu 22.04) |
+| **Linux** | 64-bit, libstdc++ from GCC 13.2 or later (e.g. Ubuntu 24.04, Fedora 39, Debian 13) |
 
 Get it at **https://mastergate.io/viewer/**. Every package is also attached to the [releases](../../releases) on GitHub, with SHA-256 checksums.
 

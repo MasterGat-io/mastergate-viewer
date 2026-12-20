@@ -94,8 +94,9 @@ jobs:
         with:
           swap-storage: false
 
-      # Ubuntu 22.04 keeps the package usable on glibc 2.35. The -dev list follows Firestorm's
-      # own build: GStreamer, LibVLC and GLib are REQUIRED pkg-config checks at configure time.
+      # The -dev list follows Firestorm's own build: GStreamer, LibVLC and GLib are REQUIRED
+      # pkg-config checks at configure time. The binaries need glibc 2.34 and GLIBCXX_3.4.32
+      # (the prebuilt WebRTC library already needs 3.4.31), so stock Ubuntu 22.04 cannot run them.
       - name: GCC and system libraries (Linux)
         if: steps.want.outputs.go == 'true' && runner.os == 'Linux'
         run: |
