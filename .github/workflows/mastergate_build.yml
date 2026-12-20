@@ -171,7 +171,8 @@ jobs:
         run: |
           mkdir -p out
           shopt -s nullglob
-          for f in build-linux-*/newview/*.tar.xz build-darwin-*/newview/*.dmg build-*/newview/Release/*Setup.exe; do cp "$f" out/; done
+          # the Linux manifest writes its tarball to RUNNER_TEMP when it runs on GitHub
+          for f in build-linux-*/newview/*.tar.xz "$RUNNER_TEMP"/MasterGateViewer-*.tar.xz build-darwin-*/newview/*.dmg build-*/newview/Release/*Setup.exe; do cp "$f" out/; done
           cd out
           ls -la
           [ -n "$(ls)" ] || { echo "no package was made"; exit 1; }
