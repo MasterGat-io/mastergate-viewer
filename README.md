@@ -42,7 +42,11 @@ Installing over an older version keeps your settings. When a new version is out,
 
 **Mesh Lab**
 
-- **Mesh Lab for Claude** can now sculpt, with every Mesh Lab brush, and paint in 3D.
+- **Rig (new workspace):** rig your mesh to the Second Life skeleton in six steps.
+  - Place the joints, bind with automatic weights, paint and fix the weights, then test on your own avatar.
+  - People, animals, winged, serpent and robot bodies, and characters made of several parts.
+  - Bake on Mesh, alpha cuts, and rigged upload of a character together, part by part or by group.
+- **Mesh Lab for Claude** can now sculpt with every Mesh Lab brush, paint in 3D and rig.
 - **Uploads:** upload only the selected objects.
 - **LODs:** give each object its own LOD levels.
 - **The scene follows you** when you teleport or reopen Mesh Lab somewhere else.
@@ -72,7 +76,7 @@ Everything Firestorm does is still here. MasterGate Viewer adds:
 | Landmarks | landmarks floater, favorites bar | **Places**: pictures, ratings, folders, history, clean-up, sharing, Destinations |
 | Making animations | the poser floater | **Motion Lab**: IK/FK posing, timeline, curves, clips and layers, paths, FBX/BVH conversion, `.anim` export |
 | Making clothes | Local Mesh | **Creator Lab**: wear your mesh before upload, rig, fit, drape, weights, stress test, versions for other bodies |
-| Making mesh | an external 3D program, then the mesh uploader | **Mesh Lab**: modelling, sculpting, 3D painting, UVs, PBR materials, baking, land impact target, upload; optionally driven by your own Claude |
+| Making mesh | an external 3D program, then the mesh uploader | **Mesh Lab**: modelling, sculpting, 3D painting, rigging, UVs, PBR materials, baking, land impact target, upload; optionally driven by your own Claude |
 | Apps | – | the MasterGate apps (Feeds, AvaTalk, Vortex, Photos, LandLord, Pulse BI, MasterAds, Wallet…) and an App Store |
 | Look | Firestorm skins | **MasterGate Neo** (default) and **MasterGate Classic**, both dark and cyan |
 
@@ -107,6 +111,7 @@ Three studios in the MG Phone that work directly in the 3D view. They are member
 
 - **Model:** polygon editing (extrude, inset, bevel, loop cut, knife, bridge, spin, mirror), parametric parts (walls with openings, windows, doors, stairs, roofs, columns), curves (roads, pipes, rails, fences) and a modifier stack (array, mirror, bevel, solidify, boolean).
 - **Sculpt** with brushes, masks and voxel remesh; **paint** in 3D on layers with smart masks and decals.
+- **Rig** to the Second Life skeleton: joint markers, automatic weights, weight brushes, a test on your own avatar, characters of several parts and rigged upload.
 - **Texture:** UV unwrap and projectors, a PBR material library (your folders, Poly Haven, ambientCG), texture tools, and baking (ambient occlusion, worn edges, high to low poly).
 - **Second Life ready:** live land impact, a solver for a target land impact (LODs), physics shapes, an upload check, and upload of the mesh with its materials from the Ship workspace.
 - **Mesh Lab for Claude:** connect your own Claude (Claude Desktop) and it builds in Mesh Lab from a description or a photo.
@@ -189,7 +194,7 @@ Every app on the MG Phone is a web page, so anyone can build one. The same app r
   - A skin's XUI files replace the default ones; `textures.xml` and the strings are merged.
   - Each skin other than Classic saves its own per-account toolbar layout (`toolbars_<skin>.xml`).
 - **Endpoints** are settings, not hard-coded: `MGPhoneURL` (the phone) and `MGPhoneAuthURL` (sign-in and notifications).
-- **Work in progress** stays behind a feature flag and is off in releases. One example is the Mesh Lab Rig workspace (`mgmeshrig.cpp`).
+- **Feature flags:** the viewer reports which features it has to the MG Phone page and to Mesh Lab for Claude, so a page never shows tools an older viewer lacks. For example, the Mesh Lab Rig workspace (`mgmeshrig.cpp`) is reported only while the `MGMeshLabRig` setting is on, as it is by default.
 
 ### Interface (Neo)
 
@@ -223,7 +228,7 @@ Every app on the MG Phone is a web page, so anyone can build one. The same app r
 | `mgphoneanimstudio.cpp`, `mgmotionread.cpp` | `studio_*` | Motion Lab: timeline, gizmos, IK, paths, motion file import |
 | `mgphonecreator.cpp`, `mgrig*.cpp`, `mgdrape.cpp`, `mgfitcore.cpp`, `mgcreator*.cpp` | `lab_*` | Creator Lab: local garments, rigging, fitting, cloth, weights |
 | `mgphonebody.cpp` | `body_*` | body shape tools |
-| `mgphonemeshlab.cpp`, `mgmesh*.cpp`, `mgtextools.cpp` | `mlab_*` | Mesh Lab: modelling kernel, sculpt, paint, bake, UVs, LODs, upload |
+| `mgphonemeshlab.cpp`, `mgmesh*.cpp`, `mgtextools.cpp` | `mlab_*` | Mesh Lab: modelling kernel, sculpt, paint, rig, bake, UVs, LODs, upload |
 | `mgmeshlabbridge.cpp` | local HTTP on 127.0.0.1 (token) | Mesh Lab for Claude: the bridge an MCP server calls (`mlab_ai` commands only) |
 | `mgphoneupdate.cpp` | `update_*` | in-viewer updates (Windows) |
 
