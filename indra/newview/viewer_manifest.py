@@ -227,8 +227,8 @@ class ViewerManifest(LLManifest,FSViewerManifest):
                         with self.prefix(src_dst=skin):
                             # include the entire textures directory recursively
                             with self.prefix(src_dst="textures"):
-                                for pattern in ("*/*.jpg", "*/*.tga", "*/*.png", "*.tga", "*.j2c",
-                                                "*.jpg", "*.png", "textures.xml"):
+                                for pattern in ("*/*/*.png", "*/*.jpg", "*/*.tga", "*/*.png", "*.tga", "*.j2c",
+                                                "*.jpg", "*.png", "textures.xml"):  # <MG/> */*/*.png: Neo keeps icons in neo/icons
                                     mg_path_if_any(pattern)
                             mg_path_if_any("xui/*/*.xml")
                             mg_path_if_any("xui/*/widgets/*.xml")

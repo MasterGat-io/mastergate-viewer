@@ -52,6 +52,9 @@
 #include "llfocusmgr.h" // <MG/>
 #include "llmenugl.h" // <MG/>
 #include "lllineeditor.h" // <MG/>
+#include "lldiriterator.h" // <MG/>
+#include "llfile.h" // <MG/>
+#include <iterator> // <MG/>
 
 LLToolBarView* gToolBarView = NULL;
 
@@ -442,14 +445,51 @@ bool LLToolBarView::addCommandInternal(const LLCommandId& command, LLToolBar* to
 
 // <MG> Each skin other than the classic MasterGate skin keeps its own saved toolbar layout,
 // so switching skins shows that skin's default layout instead of the other skin's saved one.
+// The skin is the one this session started with: a newly picked skin only applies at the next
+// start, so the layout saved at quit must still go to the running skin's file.
 static std::string mg_user_toolbars_file()
 {
-    const std::string skin = gSavedSettings.getString("SkinCurrent");
+    static const std::string skin = gSavedSettings.getString("SkinCurrent");
     if (skin.empty() || skin == "mastergate" || skin == "default")
     {
         return "toolbars.xml";
     }
     return "toolbars_" + skin + ".xml";
+}
+
+// Builds before the fix above saved another skin's layout into toolbars.xml when the skin was
+// changed: a toolbars.xml that is an exact copy of a toolbars_<skin>.xml is that layout.
+static bool mg_is_copied_layout(const std::string& file)
+{
+    if (mg_user_toolbars_file() != "toolbars.xml")
+    {
+        return false;
+    }
+    llifstream in(file.c_str(), std::ios::binary);
+    if (!in.is_open())
+    {
+        return false;
+    }
+    const std::string mine((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::vector<std::string> others;
+    if (LLFile::isdir(gDirUtilp->getLindenUserDir()))
+    {
+        LLDirIterator iter(gDirUtilp->getLindenUserDir(), "toolbars_*.xml");
+        std::string name;
+        while (iter.next(name))
+        {
+            others.push_back(gDirUtilp->add(gDirUtilp->getLindenUserDir(), name));
+        }
+    }
+    for (const std::string& other : others)
+    {
+        llifstream o(other.c_str(), std::ios::binary);
+        if (o.is_open() && std::string((std::istreambuf_iterator<char>(o)), std::istreambuf_iterator<char>()) == mine)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 // </MG>
 
@@ -464,7 +504,7 @@ bool LLToolBarView::loadToolbars(bool force_default)
     {
         toolbar_file = gDirUtilp->getExpandedFilename(LL_PATH_TOP_SKIN, "toolbars.xml"); // FS:AO - Look in skin directory, not settings
     }
-    else if (!gDirUtilp->fileExists(toolbar_file))
+    else if (!gDirUtilp->fileExists(toolbar_file) || mg_is_copied_layout(toolbar_file)) // <MG/>
     {
         LL_WARNS() << "User toolbars def not found -> use selected skin" << LL_ENDL;
         toolbar_file = gDirUtilp->getExpandedFilename(LL_PATH_TOP_SKIN, "toolbars.xml"); // FS:AO - Look in skin directory, not settings
